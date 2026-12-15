@@ -3,6 +3,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local NetworkClient = game:GetService("NetworkClient")
 local CoreGui = game:GetService("CoreGui")
 local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
 local client = require(ReplicatedStorage:WaitForChild("Data")).client
@@ -448,7 +449,6 @@ local function collectMissingLabItems(itemId, neededAmount, outTable, depth)
 	end
 end
 
--- หาดันเจี้ยนที่ดีที่สุดให้คิว #1 (เลือกดันเจี้ยนระดับต่ำสุดที่มีของชิ้นนั้นดรอปจริง โดยไม่ดึงลง Easy มั่ว)
 local function findBestDungeonForLab()
 	local targets = getOrderedLabTargets()
 	if #targets == 0 then
@@ -473,8 +473,6 @@ local function findBestDungeonForLab()
 	local targetLabel = tostring(topTarget.data.name or topTarget.id)
 	local now = os.clock()
 
-	-- 1) หาดันเจี้ยนระดับต่ำสุดที่ "มีของที่ขาดดรอปอยู่จริง" (เช่น ถ้าของดรอปเฉพาะ Medium จะเลือก Medium ไม่เลือก Easy)
-	-- และถ้าของดรอปทั้ง Easy และ Medium แต่เป็นของระดับสูง ให้ไล่เช็กจากดันที่มี item ตรงกันมากที่สุด
 	local bestIdx = nil
 	local bestScore = 0
 	local matchedItemName = nil
@@ -504,7 +502,6 @@ local function findBestDungeonForLab()
 		end
 	end
 
-	-- 2) ถ้าไม่เจอตรงๆ ให้เลือกดันเจี้ยนระดับสูงสุดที่ยังไม่ติดคูลดาวน์ดาเมจไม่พอ (ไม่ตกไป Easy)
 	if not bestIdx then
 		for idx = #dungeonList, 1, -1 do
 			local dun = dungeonList[idx]
@@ -518,7 +515,6 @@ local function findBestDungeonForLab()
 		end
 	end
 
-	-- 3) เฉพาะกรณีที่ทุกดันติดคูลดาวน์ดาเมจไม่พอจริงๆ ค่อยถอยลงมาฟาร์ม Coins
 	if not bestIdx then
 		for idx, dun in ipairs(dungeonList) do
 			local dunKey = tostring(dun.id)
@@ -578,7 +574,7 @@ local function trySmartCraft(targetItemId, neededAmount, depth)
 end
 
 -- ==========================================
--- 4. สร้าง UI รวมทั้งหมด + หน้าต่างจัดลำดับคิว Lab
+-- 4. สร้าง UI รวมทั้งหมด + หน้าต่างจัดลำดับคิว Lab + ปุ่ม Icon เปิด/ปิด UI
 -- ==========================================
 local parentGui = (gethui and gethui()) or CoreGui
 for _, oldName in ipairs({ "AutoDungeonFullUI", "AutoMerchantBuyUI", "DungeonDebugTP" }) do
@@ -920,6 +916,99 @@ qFrame.Draggable = true
 qFrame.Parent = sg
 Instance.new("UICorner", qFrame).CornerRadius = UDim.new(0, 8)
 
+-- ==========================================
+-- ปุ่ม Icon ทรงวงกลม สำหรับเปิด/ปิด UI (ลากเคลื่อนที่ได้)
+-- ==========================================
+local toggleIcon = Instance.new("ImageButton")
+toggleIcon.Name = "ToggleUIIcon"
+toggleIcon.AnchorPoint = Vector2.new(0.5, 0)
+toggleIcon.Size = UDim2.fromOffset(52, 52)
+toggleIcon.Position = UDim2.new(0.5, 0, 0, 8) -- กลางบนของจอ
+toggleIcon.BackgroundColor3 = Color3.fromRGB(25, 28, 38)
+toggleIcon.Image = "rbxassetid://110552700896064"
+toggleIcon.ScaleType = Enum.ScaleType.Crop
+toggleIcon.AutoButtonColor = false
+toggleIcon.Active = true
+toggleIcon.ZIndex = 20
+toggleIcon.Parent = sg
+Instance.new("UICorner", toggleIcon).CornerRadius = UDim.new(1, 0)
+
+local iconStroke = Instance.new("UIStroke")
+iconStroke.Color = Color3.fromRGB(215, 75, 115)
+iconStroke.Thickness = 2
+iconStroke.Parent = toggleIcon
+
+local uiVisible = true
+local wasQFrameOpen = true
+
+local function toggleMainUI()
+	uiVisible = not uiVisible
+	if uiVisible then
+		frame.Visible = true
+		qFrame.Visible = wasQFrameOpen
+		iconStroke.Color = Color3.fromRGB(215, 75, 115)
+	else
+		wasQFrameOpen = qFrame.Visible
+		frame.Visible = false
+		qFrame.Visible = false
+		iconStroke.Color = Color3.fromRGB(110, 115, 130)
+	end
+end
+
+-- ลาก + คลิก (ตัดสินคลิกตอนปล่อยนิ้ว ไม่ว่านิ้วจะหลุดปุ่มหรือไม่)
+do
+	local DRAG_THRESHOLD = 10
+	local dragging = false
+	local moved = false
+	local activeInput = nil
+	local dragStart = nil
+	local startPos = nil
+
+	toggleIcon.InputBegan:Connect(function(input)
+		if dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = false
+			activeInput = input
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = toggleIcon.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		local isMouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+		local isTouchMove = input.UserInputType == Enum.UserInputType.Touch and input == activeInput
+		if isMouseMove or isTouchMove then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			if delta.Magnitude > DRAG_THRESHOLD then
+				moved = true
+			end
+			if moved then
+				toggleIcon.Position = UDim2.new(
+					startPos.X.Scale, startPos.X.Offset + delta.X,
+					startPos.Y.Scale, startPos.Y.Offset + delta.Y
+				)
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if not dragging then return end
+		local isEnd = input == activeInput
+			or (activeInput and activeInput.UserInputType == Enum.UserInputType.MouseButton1
+				and input.UserInputType == Enum.UserInputType.MouseButton1)
+		if isEnd then
+			dragging = false
+			activeInput = nil
+			if not moved then
+				toggleMainUI()
+			end
+		end
+	end)
+end
+
 local qTitle = Instance.new("TextLabel")
 qTitle.Size = UDim2.new(1, -20, 0, 24)
 qTitle.Position = UDim2.fromOffset(10, 6)
@@ -1066,6 +1155,7 @@ refreshLabQueueList()
 
 labQueueOpenBtn.MouseButton1Click:Connect(function()
 	qFrame.Visible = not qFrame.Visible
+	wasQFrameOpen = qFrame.Visible
 	if qFrame.Visible then
 		refreshLabQueueList()
 	end
