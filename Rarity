@@ -149,6 +149,9 @@ local cachedDmgLabel = nil
 local lastKnownDmg = 0
 local lastKnownDmgStr = "?"
 
+local DMG_RESCAN_INTERVAL = 3 -- สแกนทั้ง PlayerGui ได้อย่างมากทุก 3 วินาที
+local lastDmgScan = -math.huge
+
 local function getPlayerDamage()
 	if cachedDmgLabel and cachedDmgLabel.Parent and isGuiActuallyVisible(cachedDmgLabel) then
 		local cleanText = cachedDmgLabel.Text:gsub("<[^>]+>", "")
@@ -162,6 +165,10 @@ local function getPlayerDamage()
 			end
 		end
 	end
+	if os.clock() - lastDmgScan < DMG_RESCAN_INTERVAL then
+		return lastKnownDmg, lastKnownDmgStr
+	end
+	lastDmgScan = os.clock()
 	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
 	if pGui then
 		for _, obj in ipairs(pGui:GetDescendants()) do
@@ -228,7 +235,9 @@ local JOIN_COOLDOWN = 4
 local SCAN_MERCHANT_INTERVAL = 1.0
 local SCAN_LAB_INTERVAL = 1.2
 local SCAN_UPGRADE_INTERVAL = 0.8
-local ROLL_AURA_INTERVAL = 0.25
+local ROLL_AURA_INTERVAL = 0.35 -- พักขั้นต่ำหลังสุ่มสำเร็จ (วินาที)
+local ROLL_ACK_TIMEOUT = 1.5 -- รอให้จำนวน Dice ลดลงเพื่อยืนยันว่าเซิร์ฟรับคำสั่งแล้ว
+local ROLL_BACKOFF_MAX = 5 -- เพดานเวลาพักเมื่อเซิร์ฟไม่ตอบรับติดๆ กัน
 
 local TRAVELING_MERCHANTS = {}
 local NORMAL_MERCHANTS = {}
@@ -637,13 +646,14 @@ end
 local function waitUntilUnfrozen(maxWait, statusLbl, houseName, round, maxRounds)
 	local startTime = os.clock()
 	local wasFrozen = false
+	local roundTxt = maxRounds and string.format("%d/%d", round, maxRounds) or tostring(round)
 	task.wait(0.25)
 	while (os.clock() - startTime) < maxWait do
 		if not getgenv().AutoXmasLoop then return end
 		if isCharacterFrozen() then
 			wasFrozen = true
 			if statusLbl then
-				statusLbl.Text = string.format("[รอบ %d/%d] เก็บ %s แล้ว\nตัวละครชะงักอยู่... (%.1fs)", round, maxRounds, houseName, os.clock() - startTime)
+				statusLbl.Text = string.format("[รอบ %s] เก็บ %s แล้ว\nตัวละครชะงักอยู่... (%.1fs)", roundTxt, houseName, os.clock() - startTime)
 			end
 		else
 			if wasFrozen then
@@ -651,7 +661,7 @@ local function waitUntilUnfrozen(maxWait, statusLbl, houseName, round, maxRounds
 				return
 			end
 			if statusLbl then
-				statusLbl.Text = string.format("[รอบ %d/%d] เก็บ %s แล้ว\nรอคูลดาวน์รับของ (%.1fs)", round, maxRounds, houseName, math.max(0, maxWait - (os.clock() - startTime)))
+				statusLbl.Text = string.format("[รอบ %s] เก็บ %s แล้ว\nรอคูลดาวน์รับของ (%.1fs)", roundTxt, houseName, math.max(0, maxWait - (os.clock() - startTime)))
 			end
 		end
 		task.wait(0.1)
@@ -659,7 +669,10 @@ local function waitUntilUnfrozen(maxWait, statusLbl, houseName, round, maxRounds
 end
 
 local function getSelectedRuneBuyPart()
-	local runeName = getgenv().XmasSelectedRune == "Santa" and "Santa" or "Snow"
+	local runeName = getgenv().XmasSelectedRune
+	if runeName ~= "Santa" and runeName ~= "Snow" then
+		return nil, "None"
+	end
 	local buttons = workspace:FindFirstChild("Buttons")
 	local runeModel = buttons and buttons:FindFirstChild(runeName)
 	local buyPart = runeModel and (runeModel:FindFirstChild("Buy") or runeModel.PrimaryPart or runeModel:FindFirstChildWhichIsA("BasePart", true))
@@ -909,8 +922,14 @@ labInfo.Parent = pageMain
 
 makeSectionLabel(pageEvent, "XMAS EVENT AUTOMATION", 2)
 local xmasToggleBtn = makeBtn(pageEvent, "XMAS Auto: OFF", UDim2.new(1, -20, 0, 30), UDim2.fromOffset(10, 20), C_OFF, 11)
-local snowBtn = makeBtn(pageEvent, "Snow Rune", UDim2.new(0.5, -12, 0, 28), UDim2.fromOffset(10, 58), C_OFF, 11)
-local santaBtn = makeBtn(pageEvent, "Santa Rune", UDim2.new(0.5, -12, 0, 28), UDim2.new(0.5, 2, 0, 58), C_RED, 11)
+local runeRow = Instance.new("Frame")
+runeRow.Size = UDim2.new(1, -20, 0, 28)
+runeRow.Position = UDim2.fromOffset(10, 58)
+runeRow.BackgroundTransparency = 1
+runeRow.Parent = pageEvent
+local snowBtn = makeBtn(runeRow, "Snow Rune", UDim2.new(1/3, -3, 1, 0), UDim2.new(0, 0, 0, 0), C_OFF, 11)
+local santaBtn = makeBtn(runeRow, "Santa Rune", UDim2.new(1/3, -3, 1, 0), UDim2.new(1/3, 1.5, 0, 0), C_RED, 11)
+local noRuneBtn = makeBtn(runeRow, "No Rune", UDim2.new(1/3, -3, 1, 0), UDim2.new(2/3, 3, 0, 0), C_OFF, 11)
 
 local settingsCard = Instance.new("Frame")
 settingsCard.Size = UDim2.new(1, -20, 0, 74)
@@ -1047,10 +1066,13 @@ tabEventBtn.MouseButton1Click:Connect(function() setTab(true) end)
 local atRune, lastRuneName, isCollectingTrip, roundsDone = false, nil, false, 0
 
 local function updateXmasButtons()
-	local isSnow = getgenv().XmasSelectedRune ~= "Santa"
+	local rune = getgenv().XmasSelectedRune
+	local isSnow, isSanta = rune == "Snow", rune == "Santa"
 	snowBtn.BackgroundColor3 = isSnow and Color3.fromRGB(55, 145, 220) or C_OFF
-	santaBtn.BackgroundColor3 = (not isSnow) and C_RED or C_OFF
-	xmasToggleBtn.Text = getgenv().AutoXmasLoop and ("XMAS Auto (" .. getgenv().XmasSelectedRune .. "): ON") or "XMAS Auto: OFF"
+	santaBtn.BackgroundColor3 = isSanta and C_RED or C_OFF
+	noRuneBtn.BackgroundColor3 = (not isSnow and not isSanta) and C_ORANGE or C_OFF
+	local runeLabel = (isSnow or isSanta) and rune or "No Rune"
+	xmasToggleBtn.Text = getgenv().AutoXmasLoop and ("XMAS Auto (" .. runeLabel .. "): ON") or "XMAS Auto: OFF"
 	xmasToggleBtn.BackgroundColor3 = getgenv().AutoXmasLoop and C_ON or C_OFF
 end
 updateXmasButtons()
@@ -1064,6 +1086,14 @@ end)
 santaBtn.MouseButton1Click:Connect(function()
 	getgenv().XmasSelectedRune = "Santa"
 	atRune = false
+	updateXmasButtons()
+end)
+
+noRuneBtn.MouseButton1Click:Connect(function()
+	getgenv().XmasSelectedRune = "None"
+	atRune = false
+	isCollectingTrip = false
+	roundsDone = 0
 	updateXmasButtons()
 end)
 
@@ -1488,7 +1518,7 @@ local function collectConfig()
 	table.sort(dicesOn)
 	cfg.SelectedAuraDices = dicesOn
 
-	cfg.XmasSelectedRune = env.XmasSelectedRune == "Santa" and "Santa" or "Snow"
+	cfg.XmasSelectedRune = (env.XmasSelectedRune == "Santa" or env.XmasSelectedRune == "Snow") and env.XmasSelectedRune or "None"
 	cfg.MinPresentsThreshold = tonumber(env.MinPresentsThreshold) or 0
 	cfg.CollectRoundsPerTrip = tonumber(env.CollectRoundsPerTrip) or 3
 
@@ -1550,7 +1580,7 @@ local function applyConfig(cfg)
 		env.SelectedAuraDices = sel
 	end
 
-	if cfg.XmasSelectedRune == "Santa" or cfg.XmasSelectedRune == "Snow" then
+	if cfg.XmasSelectedRune == "Santa" or cfg.XmasSelectedRune == "Snow" or cfg.XmasSelectedRune == "None" then
 		env.XmasSelectedRune = cfg.XmasSelectedRune
 	end
 	if type(cfg.MinPresentsThreshold) == "number" and cfg.MinPresentsThreshold >= 0 then
@@ -1635,18 +1665,48 @@ task.spawn(function()
 	end
 end)
 
+-- cache สถานะที่คำนวณแพง (วนอ่านงานวิจัย/อัปเกรดทั้งหมด) ไม่ให้เรียกทุก 0.25 วินาที
+local STATE_CACHE_TTL = 1.5
+local doneStateCache = { t = -math.huge, lab = false, upg = false, top = "Lab" }
+
+local function getDoneStates()
+	if os.clock() - doneStateCache.t >= STATE_CACHE_TTL then
+		doneStateCache.t = os.clock()
+		doneStateCache.lab = isCrimsonLabAllDone()
+		doneStateCache.upg = isDungeonUpgradesAllDone()
+		local targets = getOrderedLabTargets()
+		doneStateCache.top = targets[1] and tostring(targets[1].data.name or targets[1].id) or "Lab"
+	end
+	return doneStateCache.lab, doneStateCache.upg, doneStateCache.top
+end
+
 task.spawn(function()
 	local lastTarget, lastJoinTry, lastLeaveTry, enteredDungeonTime, prevDId, wiggleStep = nil, 0, 0, 0, "", 1
+	local smartCache = { t = -math.huge, idx = nil, reason = nil }
 	while sg.Parent do
 		local hrp = getHRP()
 		local dId = tostring(client.dungeons.current())
 		local room = tostring(client.dungeons.room())
 		if dId ~= prevDId then
 			prevDId = dId
-			if dId ~= "" then enteredDungeonTime = os.clock() end
+			if dId ~= "" then
+				enteredDungeonTime = os.clock()
+				lastDmgScan = -math.huge -- เข้าดันใหม่ ให้สแกนหา label Damage ได้ทันที
+			end
 		end
-		local labDone = isCrimsonLabAllDone()
-		local dunUpgDone = isDungeonUpgradesAllDone()
+
+		-- ปิดทุกฟีเจอร์ของดันเจี้ยน -> ไม่ต้องคำนวณ/สแกนอะไรเลย
+		if not (getgenv().AutoThornRuneWhenDone or getgenv().AutoJoinDungeon or getgenv().AutoDungeonAll or getgenv().AutoLeaveIfWeak) then
+			prioBanner.Text = "Status: Idle (Dungeon OFF)"
+			info1.Text = string.format("Dungeon: %s | Room: %s", dId == "" and "None" or dId, room)
+			task.wait(0.5)
+			continue
+		end
+
+		local labDone, dunUpgDone, labTopName = false, false, "Lab"
+		if getgenv().AutoThornRuneWhenDone or getgenv().AutoJoinDungeon or getgenv().AutoDungeonAll then
+			labDone, dunUpgDone, labTopName = getDoneStates()
+		end
 
 		if getgenv().AutoThornRuneWhenDone and labDone and dunUpgDone then
 			prioBanner.Text = "Priority 3: All Maxed -> Auto Thorn Rune"
@@ -1688,11 +1748,13 @@ task.spawn(function()
 		local smartReason = nil
 		if getgenv().AutoJoinDungeon or getgenv().AutoDungeonAll then
 			if not labDone then
-				local orderedTargets = getOrderedLabTargets()
-				local topName = orderedTargets[1] and tostring(orderedTargets[1].data.name or orderedTargets[1].id) or "Lab"
-				prioBanner.Text = "Priority 1: Focus Lab -> " .. topName
+				prioBanner.Text = "Priority 1: Focus Lab -> " .. labTopName
 				if getgenv().SmartDungeonDifficulty then
-					local bestIdx, matchedItem = findBestDungeonForLab()
+					if os.clock() - smartCache.t >= STATE_CACHE_TTL then
+						smartCache.t = os.clock()
+						smartCache.idx, smartCache.reason = findBestDungeonForLab()
+					end
+					local bestIdx, matchedItem = smartCache.idx, smartCache.reason
 					if bestIdx and bestIdx ~= selectedIdx then
 						selectedIdx = bestIdx
 						updateSelectedLabel()
@@ -1713,7 +1775,10 @@ task.spawn(function()
 			prioBanner.Text = "Status: Idle (Dungeon OFF)"
 		end
 
-		local myDmg, myDmgStr = getPlayerDamage()
+		local myDmg, myDmgStr = lastKnownDmg, lastKnownDmgStr
+		if dId ~= "" then
+			myDmg, myDmgStr = getPlayerDamage() -- อยู่นอกดัน ไม่ต้องสแกนหา Damage
+		end
 		info1.Text = string.format("Dungeon: %s | Room: %s | DMG: %s", dId == "" and "None" or dId, room, myDmgStr)
 
 		if dId == "" then
@@ -1758,6 +1823,7 @@ task.spawn(function()
 
 		if getgenv().AutoLeaveIfWeak and (os.clock() - enteredDungeonTime >= 4) and myDmg > 0 and highestMobHP > 0 and myDmg < (highestMobHP * DAMAGE_RATIO_REQUIRED) then
 			weakDungeonCooldowns[dId] = os.clock() + WEAK_DUNGEON_COOLDOWN
+			smartCache.t = -math.huge -- cooldown เปลี่ยน ให้ Smart คำนวณดันใหม่ทันที
 			if os.clock() - lastLeaveTry >= 2.5 then
 				lastLeaveTry = os.clock()
 				info2.Text = string.format("Weak! (%s < %s) -> Leaving", myDmgStr, Utils.short(highestMobHP))
@@ -1999,7 +2065,7 @@ task.spawn(function()
 end)
 
 task.spawn(function()
-	local totalAuraRolled, lastDiceRefresh = 0, 0
+	local totalAuraRolled, lastDiceRefresh, rollFailStreak = 0, 0, 0
 	while sg.Parent do
 		if dFrame.Visible and (os.clock() - lastDiceRefresh >= 2) then
 			lastDiceRefresh = os.clock()
@@ -2030,14 +2096,42 @@ task.spawn(function()
 			task.wait(0.6)
 			continue
 		end
-		totalAuraRolled += 1
 		auraInfo.Text = string.format("Aura: [%s] (x%s | %d)", chosenDice.name, Utils.short(chosenDiceOwned, 0), totalAuraRolled)
+		local sendAt = os.clock()
 		pcall(function() Packets.auras.packets.requestRoll.send(chosenDice.rawKey) end)
-		task.wait(ROLL_AURA_INTERVAL)
+
+		-- รอยืนยัน: จำนวน Dice ต้องลดลง ถึงจะถือว่าเซิร์ฟรับการสุ่มแล้ว
+		local acked = false
+		while os.clock() - sendAt < ROLL_ACK_TIMEOUT do
+			task.wait(0.1)
+			if not getgenv().AutoRollAura then break end
+			if getLabItemCount(chosenDice.item) < chosenDiceOwned then
+				acked = true
+				break
+			end
+		end
+
+		if acked then
+			rollFailStreak = 0
+			totalAuraRolled += 1
+			task.wait(ROLL_AURA_INTERVAL)
+		elseif getgenv().AutoRollAura then
+			-- เซิร์ฟไม่ตอบ (ติด cooldown / ถูกปฏิเสธ) -> ถอยเวลาเป็นทวีคูณ ไม่ยิงซ้ำรัวๆ
+			rollFailStreak += 1
+			local backoff = math.min(ROLL_BACKOFF_MAX, ROLL_AURA_INTERVAL * (2 ^ rollFailStreak))
+			auraInfo.Text = string.format("Aura: [%s] ไม่มีผล x%d -> พัก %.1fs", chosenDice.name, rollFailStreak, backoff)
+			task.wait(backoff)
+		end
 	end
 end)
 
+local function xmasUsesRune()
+	local r = getgenv().XmasSelectedRune
+	return r == "Santa" or r == "Snow"
+end
+
 task.spawn(function()
+	local noRuneCycles = 0
 	while sg.Parent do
 		if not getgenv().AutoXmasLoop then
 			atRune = false
@@ -2052,6 +2146,31 @@ task.spawn(function()
 			task.wait(0.5)
 			continue
 		end
+		if not xmasUsesRune() then
+			-- โหมด No Rune: เก็บของขวัญจากบ้านที่พร้อมรับวนไปเรื่อยๆ (ไม่สนค่า Min Presents / Collect Rounds)
+			isCollectingTrip, roundsDone, atRune = false, 0, false
+			local presentsNow = getCurrentPresents()
+			local readyHouses, totalHouses = getReadyHouses()
+			if #readyHouses > 0 then
+				noRuneCycles += 1
+				for i, house in ipairs(readyHouses) do
+					if not getgenv().AutoXmasLoop or xmasUsesRune() then break end
+					local htp = getHRP()
+					if not htp then break end
+					if isHouseReady(house) then
+						xmasStatusLbl.Text = string.format("[No Rune | รอบที่ %d] กำลังเก็บ %s (%d/%d)\nPresents: %s", noRuneCycles, house.Name, i, #readyHouses, formatShortNum(presentsNow))
+						collectHouse(htp, house)
+						waitUntilUnfrozen(POST_COLLECT_WAIT, xmasStatusLbl, house.Name, noRuneCycles, nil)
+					end
+				end
+				task.wait(0.1)
+			else
+				xmasStatusLbl.Text = string.format("[No Rune] รอบ้านพร้อมรับของ (0/%d)\nPresents: %s", totalHouses, formatShortNum(presentsNow))
+				task.wait(0.5)
+			end
+			continue
+		end
+
 		local presents = getCurrentPresents()
 		if not isCollectingTrip and presents ~= nil and presents < getgenv().MinPresentsThreshold then
 			isCollectingTrip = true
