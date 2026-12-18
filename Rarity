@@ -4,6 +4,7 @@ local NetworkClient = game:GetService("NetworkClient")
 local CoreGui = game:GetService("CoreGui")
 local VirtualUser = game:GetService("VirtualUser")
 local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local client = require(ReplicatedStorage:WaitForChild("Data")).client
@@ -830,6 +831,7 @@ local allMerchantNames = {}
 for _, id in ipairs(TRAVELING_MERCHANTS) do table.insert(allMerchantNames, id) end
 for _, id in ipairs(NORMAL_MERCHANTS) do table.insert(allMerchantNames, id) end
 
+local merchantBtns = {}
 local mBar = Instance.new("ScrollingFrame")
 mBar.Size = UDim2.new(1, -20, 0, 28)
 mBar.Position = UDim2.fromOffset(10, 150)
@@ -848,6 +850,7 @@ mLayout.Parent = mBar
 
 for _, mId in ipairs(allMerchantNames) do
 	local mBtn = makeBtn(mBar, mId .. ": OFF", UDim2.fromOffset(74, 24), UDim2.new(), C_OFF, 9)
+	merchantBtns[mId] = mBtn
 	mBtn.MouseButton1Click:Connect(function()
 		local newState = not (getgenv().AutoBuyMerchants[mId] == true)
 		getgenv().AutoBuyMerchants[mId] = newState
@@ -1396,6 +1399,240 @@ afkBtn.MouseButton1Click:Connect(function()
 	applyRejoinServiceLock(getgenv().AntiAFKEnabled)
 	afkBtn.Text = getgenv().AntiAFKEnabled and "Anti-AFK & Block Rejoin: ON" or "Anti-AFK & Block Rejoin: OFF"
 	afkBtn.BackgroundColor3 = getgenv().AntiAFKEnabled and C_ON or C_OFF
+end)
+
+-- ==========================================
+-- AUTO SAVE / LOAD CONFIG  (folder: im_.vox | file: <UserId>.json)
+-- ==========================================
+local CONFIG_FOLDER = "im_.vox"
+local CONFIG_PATH = CONFIG_FOLDER .. "/" .. tostring(LocalPlayer.UserId) .. ".json"
+local CONFIG_VERSION = 1
+local CONFIG_SAVE_INTERVAL = 2
+
+local cfgSupported = type(writefile) == "function" and type(readfile) == "function"
+	and type(isfile) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
+
+local cfgLbl = Instance.new("TextLabel")
+cfgLbl.Size = UDim2.new(0, 110, 1, 0)
+cfgLbl.Position = UDim2.new(1, -118, 0, 0)
+cfgLbl.BackgroundTransparency = 1
+cfgLbl.Text = ""
+cfgLbl.TextColor3 = C_MUTED
+cfgLbl.Font = Enum.Font.Gotham
+cfgLbl.TextSize = 9
+cfgLbl.TextXAlignment = Enum.TextXAlignment.Right
+cfgLbl.Parent = header
+
+local BOOL_KEYS = {
+	"AutoDungeonAll", "AutoJoinDungeon", "SmartDungeonDifficulty", "AutoLeaveIfWeak",
+	"AutoBuyOnlyUnowned", "AutoCrimsonLab", "AutoCraftLabPotions", "AutoDungeonUpgrades",
+	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop",
+}
+
+-- ซิงก์ข้อความ/สีของปุ่มและช่องกรอกทั้งหมดให้ตรงกับค่าใน getgenv()
+local function refreshAllButtons()
+	local env = getgenv()
+	local function setBtn(btn, label, on, onColor)
+		btn.Text = label .. (on and ": ON" or ": OFF")
+		btn.BackgroundColor3 = on and onColor or C_OFF
+	end
+	setBtn(tpBtn, "Auto Clear", env.AutoDungeonAll, C_ON)
+	setBtn(joinBtn, "Auto Join", env.AutoJoinDungeon, C_BLUE)
+	setBtn(smartDunBtn, "Smart", env.SmartDungeonDifficulty, C_ORANGE)
+	setBtn(dmgCheckBtn, "Auto Leave If Weak (DMG < 25% MaxHP)", env.AutoLeaveIfWeak, C_ORANGE)
+	setBtn(labBtn, "Lab", env.AutoCrimsonLab, Color3.fromRGB(175, 45, 75))
+	setBtn(craftBtn, "Craft", env.AutoCraftLabPotions, C_PURPLE)
+	setBtn(dunUpgBtn, "Dun Upg", env.AutoDungeonUpgrades, C_ORANGE)
+	setBtn(thornBtn, "All Done -> Auto Thorn Rune", env.AutoThornRuneWhenDone, C_ON)
+	setBtn(afkBtn, "Anti-AFK & Block Rejoin", env.AntiAFKEnabled, C_ON)
+	setBtn(auraRollBtn, "Aura Roll", env.AutoRollAura, C_PURPLE)
+	modeBtn.Text = env.AutoBuyOnlyUnowned and "Traveling Mode: Only Unowned" or "Traveling Mode: Buy All In Stock"
+	modeBtn.BackgroundColor3 = env.AutoBuyOnlyUnowned and C_ORANGE or C_BLUE
+	qModeBtn.Text = env.LabOnlySelectedQueue and "After Queue: หยุด & ไป Prio 2" or "After Queue: อัปสายที่เหลือต่อ"
+	qModeBtn.BackgroundColor3 = env.LabOnlySelectedQueue and C_ORANGE or C_BLUE
+	for name, btn in pairs(merchantBtns) do
+		setBtn(btn, name, env.AutoBuyMerchants[name] == true, C_ON)
+	end
+	minInput.Text = formatShortNum(env.MinPresentsThreshold)
+	roundInput.Text = tostring(env.CollectRoundsPerTrip)
+	updateSelectedLabel()
+	updateXmasButtons()
+	refreshLabQueueList()
+	refreshAuraDiceList()
+end
+
+local function collectConfig()
+	local env = getgenv()
+	local cfg = { version = CONFIG_VERSION }
+	for _, k in ipairs(BOOL_KEYS) do
+		cfg[k] = env[k] == true
+	end
+
+	local merchantsOn = {}
+	for name, on in pairs(env.AutoBuyMerchants) do
+		if on == true then table.insert(merchantsOn, tostring(name)) end
+	end
+	table.sort(merchantsOn)
+	cfg.AutoBuyMerchants = merchantsOn
+
+	local queue = {}
+	for _, id in ipairs(env.LabPriorityQueue) do
+		table.insert(queue, tostring(id))
+	end
+	cfg.LabPriorityQueue = queue
+
+	local dicesOn = {}
+	for key, on in pairs(env.SelectedAuraDices) do
+		if on == true then table.insert(dicesOn, tostring(key)) end
+	end
+	table.sort(dicesOn)
+	cfg.SelectedAuraDices = dicesOn
+
+	cfg.XmasSelectedRune = env.XmasSelectedRune == "Santa" and "Santa" or "Snow"
+	cfg.MinPresentsThreshold = tonumber(env.MinPresentsThreshold) or 0
+	cfg.CollectRoundsPerTrip = tonumber(env.CollectRoundsPerTrip) or 3
+
+	local dun = getSelectedDungeon()
+	cfg.SelectedDungeonId = dun and tostring(dun.id) or ""
+
+	local p = toggleIcon.Position
+	cfg.IconPosition = { p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset }
+	return cfg
+end
+
+local function applyIconPosition(arr)
+	if type(arr) ~= "table" or #arr ~= 4 then return end
+	for i = 1, 4 do
+		if type(arr[i]) ~= "number" then return end
+	end
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local absX = arr[1] * vp.X + arr[2]
+	local absY = arr[3] * vp.Y + arr[4]
+	local cx = math.clamp(absX, 25, math.max(25, vp.X - 25))
+	local cy = math.clamp(absY, 0, math.max(0, vp.Y - 50))
+	if cx == absX and cy == absY then
+		toggleIcon.Position = UDim2.new(arr[1], arr[2], arr[3], arr[4])
+	else
+		toggleIcon.Position = UDim2.fromOffset(cx, cy) -- ตำแหน่งที่บันทึกไว้หลุดจอ (เปลี่ยนขนาดจอ) -> ดึงกลับ
+	end
+end
+
+local function applyConfig(cfg)
+	local env = getgenv()
+
+	for _, k in ipairs(BOOL_KEYS) do
+		if type(cfg[k]) == "boolean" then env[k] = cfg[k] end
+	end
+
+	if type(cfg.AutoBuyMerchants) == "table" then
+		for _, name in ipairs(cfg.AutoBuyMerchants) do
+			local key = tostring(name)
+			if env.AutoBuyMerchants[key] ~= nil then env.AutoBuyMerchants[key] = true end
+		end
+	end
+
+	if type(cfg.LabPriorityQueue) == "table" then
+		local queue = {}
+		for _, id in ipairs(cfg.LabPriorityQueue) do
+			table.insert(queue, tostring(id))
+		end
+		env.LabPriorityQueue = queue
+	end
+
+	if type(cfg.SelectedAuraDices) == "table" then
+		local valid = {}
+		for _, d in ipairs(diceList) do valid[d.key] = true end
+		local sel = {}
+		for _, key in ipairs(cfg.SelectedAuraDices) do
+			if valid[tostring(key)] then sel[tostring(key)] = true end
+		end
+		env.SelectedAuraDices = sel
+	end
+
+	if cfg.XmasSelectedRune == "Santa" or cfg.XmasSelectedRune == "Snow" then
+		env.XmasSelectedRune = cfg.XmasSelectedRune
+	end
+	if type(cfg.MinPresentsThreshold) == "number" and cfg.MinPresentsThreshold >= 0 then
+		env.MinPresentsThreshold = cfg.MinPresentsThreshold
+	end
+	if type(cfg.CollectRoundsPerTrip) == "number" and cfg.CollectRoundsPerTrip >= 1 then
+		env.CollectRoundsPerTrip = math.floor(cfg.CollectRoundsPerTrip)
+	end
+
+	if type(cfg.SelectedDungeonId) == "string" and cfg.SelectedDungeonId ~= "" then
+		for idx, d in ipairs(dungeonList) do
+			if tostring(d.id) == cfg.SelectedDungeonId then
+				selectedIdx = idx
+				break
+			end
+		end
+	end
+
+	applyIconPosition(cfg.IconPosition)
+	atRune = false
+end
+
+local lastSavedJson = nil
+
+local function saveConfig(force)
+	if not cfgSupported then return end
+	local okEnc, encoded = pcall(function()
+		return HttpService:JSONEncode(collectConfig())
+	end)
+	if not okEnc then return end
+	if not force and encoded == lastSavedJson then return end
+	local okWrite = pcall(function()
+		if not isfolder(CONFIG_FOLDER) then makefolder(CONFIG_FOLDER) end
+		writefile(CONFIG_PATH, encoded)
+	end)
+	if okWrite then
+		lastSavedJson = encoded
+		cfgLbl.Text = "Saved " .. os.date("%H:%M:%S")
+	else
+		cfgLbl.Text = "Save failed"
+	end
+end
+
+local function loadConfig()
+	if not cfgSupported then
+		cfgLbl.Text = "No writefile"
+		return
+	end
+	local okFile, exists = pcall(isfile, CONFIG_PATH)
+	if not (okFile and exists) then
+		cfgLbl.Text = "New config"
+		return
+	end
+	local okRead, raw = pcall(readfile, CONFIG_PATH)
+	if not okRead or type(raw) ~= "string" then
+		cfgLbl.Text = "Read failed"
+		return
+	end
+	local okDec, cfg = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not okDec or type(cfg) ~= "table" then
+		-- ไฟล์เสีย: สำรองไว้ก่อนแล้วเริ่มใหม่ ไม่ทับทิ้งเงียบๆ
+		pcall(writefile, CONFIG_PATH .. ".bak", raw)
+		cfgLbl.Text = "Corrupt (.bak)"
+		return
+	end
+	local okApply = pcall(applyConfig, cfg)
+	pcall(refreshAllButtons)
+	if getgenv().AntiAFKEnabled then applyRejoinServiceLock(true) end
+	cfgLbl.Text = okApply and "Config loaded" or "Loaded (partial)"
+end
+
+loadConfig()
+saveConfig(true) -- สร้างโฟลเดอร์/ไฟล์ทันทีตั้งแต่รันครั้งแรก
+
+task.spawn(function()
+	while sg.Parent do
+		task.wait(CONFIG_SAVE_INTERVAL)
+		if not sg.Parent then break end -- สคริปต์เก่าที่ถูกรันทับ ไม่เขียนไฟล์ซ้ำ
+		saveConfig(false)
+	end
 end)
 
 task.spawn(function()
