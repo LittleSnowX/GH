@@ -1,3 +1,10 @@
+--[[
+	Rarity RNG
+	Made by VOXX
+	Release v1.0
+	Config: im_.vox/<UserId>.json  (+ <UserId>_items.json)
+]]
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local NetworkClient = game:GetService("NetworkClient")
@@ -36,6 +43,7 @@ getgenv().LabOnlySelectedQueue = false
 getgenv().AutoRollAura = false
 getgenv().SelectedAuraDices = getgenv().SelectedAuraDices or {}
 getgenv().AutoXmasLoop = false
+getgenv().AutoCollectDrops = false
 getgenv().XmasSelectedRune = getgenv().XmasSelectedRune or "Santa"
 getgenv().MinPresentsThreshold = getgenv().MinPresentsThreshold or 10000000
 getgenv().CollectRoundsPerTrip = getgenv().CollectRoundsPerTrip or 3
@@ -695,10 +703,104 @@ local function warpToRuneOnce(hrp, buyPart)
 	return false
 end
 
+
+-- ==========================================
+-- เก็บกล่องของขวัญที่ตกพื้น: workspace.Presents.Drops (ทำก่อนไปเก็บบ้าน)
+-- ==========================================
+local DROP_MAX_TRIES = 3 -- กล่องที่ลองแล้วไม่หาย (เก็บไม่ได้) จะข้าม ไม่วนซ้ำ
+local DROP_BATCH_MAX = 25 -- เก็บต่อรอบไม่เกินนี้ แล้วกลับไปเช็กสถานะลูปใหม่
+local dropTries = setmetatable({}, { __mode = "k" })
+
+local function getDropPart(drop)
+	if drop:IsA("BasePart") then return drop end
+	return (drop:IsA("Model") and drop.PrimaryPart) or drop:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- Folder -> เจาะลงไป | Model ที่มี Part ตรงๆ / BasePart -> นับเป็น 1 กล่อง | Model ที่มีแต่ Model ย่อย -> เจาะลงไป
+local function gatherDrops(inst, out, depth)
+	if depth > 4 then return end
+	for _, child in ipairs(inst:GetChildren()) do
+		if child:IsA("BasePart") then
+			table.insert(out, child)
+		elseif child:IsA("Model") then
+			local hasPart = false
+			for _, c in ipairs(child:GetChildren()) do
+				if c:IsA("BasePart") then hasPart = true break end
+			end
+			if hasPart then
+				table.insert(out, child)
+			else
+				gatherDrops(child, out, depth + 1)
+			end
+		elseif child:IsA("Folder") then
+			gatherDrops(child, out, depth + 1)
+		end
+	end
+end
+
+local function getFloorDrops()
+	local presentsFolder = workspace:FindFirstChild("Presents")
+	local dropsFolder = presentsFolder and presentsFolder:FindFirstChild("Drops")
+	local out = {}
+	if dropsFolder then gatherDrops(dropsFolder, out, 0) end
+	return out
+end
+
+local function collectDrop(hrp, drop)
+	local part = getDropPart(drop)
+	if not hrp or not part then return end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = part.CFrame * CFrame.new(0, 2, 0)
+	end)
+	task.wait(0.08)
+	if firetouchinterest then
+		pcall(function()
+			firetouchinterest(hrp, part, 0)
+			task.wait(0.03)
+			firetouchinterest(hrp, part, 1)
+		end)
+	end
+	local prompt = drop:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled and fireproximityprompt then pcall(fireproximityprompt, prompt) end
+	local click = drop:FindFirstChildWhichIsA("ClickDetector", true)
+	if click and fireclickdetector then pcall(fireclickdetector, click) end
+end
+
+-- คืนจำนวนกล่องที่ลงมือเก็บในรอบนี้ (0 = ไม่มีให้เก็บ)
+local function collectAllDrops(statusLbl)
+	local hrp = getHRP()
+	if not hrp then return 0 end
+	local list = {}
+	for _, d in ipairs(getFloorDrops()) do
+		if (dropTries[d] or 0) < DROP_MAX_TRIES and getDropPart(d) then table.insert(list, d) end
+	end
+	if #list == 0 then return 0 end
+	table.sort(list, function(a, b)
+		return (getDropPart(a).Position - hrp.Position).Magnitude < (getDropPart(b).Position - hrp.Position).Magnitude
+	end)
+	local done = 0
+	for i, drop in ipairs(list) do
+		if done >= DROP_BATCH_MAX or not getgenv().AutoXmasLoop or not getgenv().AutoCollectDrops then break end
+		if drop.Parent then
+			local h = getHRP()
+			if not h then break end
+			dropTries[drop] = (dropTries[drop] or 0) + 1
+			if statusLbl then
+				statusLbl.Text = string.format("เก็บกล่องของขวัญที่ตกพื้น (%d/%d)\n(ทำก่อนไปเก็บบ้าน)", i, #list)
+			end
+			collectDrop(h, drop)
+			done += 1
+			task.wait(0.12)
+		end
+	end
+	return done
+end
+
 -- ==========================================
 -- ITEMS: AUTO USE / AUTO CRAFT (ยิง Remote ตรง + คราฟทีละขวดเมื่อหมด)
 -- ==========================================
-local itemList, ItemCfg, itemRuntime, resetItemRuntime, snapshotBoosts
+local itemList, ItemCfg, itemRuntime, resetItemRuntime
 local itemUiHooks, processItemUse, saveItemState, xmasUsesRune, getItemRemainingSec
 local atRune, lastRuneName, isCollectingTrip, roundsDone = false, nil, false, 0
 do
@@ -798,17 +900,6 @@ function resetItemRuntime(it)
 	rt.blocked, rt.msg = nil, nil
 end
 
-function snapshotBoosts()
-	local snap = {}
-	pcall(function()
-		for name, sig in pairs(client.boosts) do
-			local ok, v = pcall(sig)
-			if ok then snap[tostring(name)] = v end
-		end
-	end)
-	return snap
-end
-
 local function sendUse(itemId)
 	return pcall(function()
 		Packets.clientRemotes.packets.useItem.send({
@@ -818,11 +909,51 @@ local function sendUse(itemId)
 	end)
 end
 
+-- ---------- อ่านบัฟที่ใช้อยู่จาก GUI ของเกม: PlayerGui.Main.Displays.TimeBoosts.<itemId>.Time ----------
+local function getTimeBoostsFolder()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local main = pg and pg:FindFirstChild("Main")
+	local displays = main and main:FindFirstChild("Displays")
+	return displays and displays:FindFirstChild("TimeBoosts")
+end
+
+-- "1h" / "26m" / "1h 5m" / "45s" / "1d" -> วินาที (เป็นค่าปัดเศษตามที่เกมโชว์)
+local function parseTimeText(t)
+	t = (tostring(t or ""):gsub("<[^>]+>", ""))
+	local total, found = 0, false
+	local mult = { d = 86400, h = 3600, m = 60, s = 1 }
+	for n, u in t:gmatch("(%d+)%s*([dhms])") do
+		total += tonumber(n) * mult[u]
+		found = true
+	end
+	return found and total or nil
+end
+
+-- คืน nil = ไม่มี GUI นี้ (ใช้วิธีสำรอง) | 0 = ไม่มีบัฟ | >0 = มีบัฟ (วินาทีโดยประมาณ)
+local function getGuiRemaining(it)
+	local folder = getTimeBoostsFolder()
+	if not folder then return nil end
+	local frame = folder:FindFirstChild(it.id)
+	if not frame then
+		local lid = it.id:lower()
+		for _, c in ipairs(folder:GetChildren()) do
+			if c.Name:lower() == lid then frame = c break end
+		end
+	end
+	if not frame then return 0 end
+	if frame:IsA("GuiObject") and not frame.Visible then return 0 end
+	local lbl = frame:FindFirstChild("Time", true)
+	local secs = lbl and lbl:IsA("TextLabel") and parseTimeText(lbl.Text) or nil
+	return secs or 1
+end
+
 function getItemRemainingSec(it)
 	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	local guiRem = getGuiRemaining(it)
+	if guiRem ~= nil then return guiRem end -- ข้อมูลจริงจากเกม (นับที่กดเองด้วย)
 	if not rt.lastUse then return 0 end
 	local dur = (cfg.fallbackSec and cfg.fallbackSec > 0) and cfg.fallbackSec or it.defaultDur
-	return math.max(0, math.ceil((rt.lastUse + dur) - os.clock()))
+	return math.max(0, math.ceil(rt.lastUse + dur - os.clock()))
 end
 
 local function isItemActive(it)
@@ -832,7 +963,7 @@ local function isItemActive(it)
 end
 
 local function useItemOnce(it)
-	local rt = itemRuntime[it.id]
+	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
 	local before = getLabItemCount(it.id)
 	local ok, err = sendUse(it.id)
 	if not ok then
@@ -862,6 +993,7 @@ local function useItemOnce(it)
 	rt.msg = nil
 	rt.lastUse = os.clock()
 	table.insert(rt.useTimes, rt.lastUse)
+
 	return true
 end
 
@@ -888,7 +1020,7 @@ function processItemUse(it)
 
 	-- ถ้าของหมดและเปิด Craft ไว้ -> คราฟให้ทีละ 1 ขวดแล้วค่อยกดใช้
 	if getLabItemCount(it.id) < 1 then
-		if cfg.craft and it.craftable then
+		if it.craftable then -- ของหมด + เปิด Use อยู่ = คราฟเองอัตโนมัติ ทีละ 1 ขวด
 			itemUiHooks.status("Craft (1x): " .. it.name)
 			if trySmartCraft(it.rawId, 1, 0) then
 				rt.state = "crafting"
@@ -902,7 +1034,7 @@ function processItemUse(it)
 			end
 		end
 		if getLabItemCount(it.id) < 1 then
-			rt.state = cfg.craft and "no-mat" or "empty"
+			rt.state = it.craftable and "no-mat" or "empty"
 			return false
 		end
 	end
@@ -967,10 +1099,11 @@ local function loadItemState()
 	end
 end
 loadItemState()
+
 end
 
 -- ==========================================
--- UI (ดีไซน์ใหม่: sidebar + แยกหน้า)   UI เดิมสำรองไว้ที่ RaritySuite_OldUI_backup.lua
+-- UI
 -- ==========================================
 local C = {
 	BG = Color3.fromRGB(13, 15, 23),
@@ -1142,13 +1275,13 @@ end
 
 -- ---------- ScreenGui + หน้าต่างหลัก ----------
 local parentGui = (gethui and gethui()) or CoreGui
-for _, oldName in ipairs({ "AutoDungeonFullUI", "AutoMerchantBuyUI", "DungeonDebugTP", "XmasEventLoopUI", "XmasSuiteUI" }) do
+for _, oldName in ipairs({ "RarityRNG", "AutoDungeonFullUI", "AutoMerchantBuyUI", "DungeonDebugTP", "XmasEventLoopUI", "XmasSuiteUI" }) do
 	local old = parentGui:FindFirstChild(oldName)
 	if old then old:Destroy() end
 end
 
 local sg = Instance.new("ScreenGui")
-sg.Name = "AutoDungeonFullUI"
+sg.Name = "RarityRNG"
 sg.ResetOnSpawn = false
 sg.Parent = parentGui
 sg.Destroying:Connect(function()
@@ -1186,15 +1319,33 @@ accentDot.Parent = header
 Instance.new("UICorner", accentDot).CornerRadius = UDim.new(1, 0)
 
 local titleLbl = Instance.new("TextLabel")
-titleLbl.Size = UDim2.fromOffset(200, 40)
+titleLbl.Size = UDim2.fromOffset(96, 40)
 titleLbl.Position = UDim2.fromOffset(30, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "Rarity Suite"
+titleLbl.Text = "Rarity RNG"
 titleLbl.TextColor3 = C.TEXT
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 14
 titleLbl.TextXAlignment = Enum.TextXAlignment.Left
 titleLbl.Parent = header
+
+-- ชื่อสคริปต์ + ผู้สร้าง แสดงเป็นสีรุ้ง (RGB) วนสี
+local creditLbl = Instance.new("TextLabel")
+creditLbl.Size = UDim2.fromOffset(110, 40)
+creditLbl.Position = UDim2.fromOffset(128, 0)
+creditLbl.BackgroundTransparency = 1
+creditLbl.Text = "Made by VOXX"
+creditLbl.TextColor3 = C.TEXT
+creditLbl.Font = Enum.Font.GothamBold
+creditLbl.TextSize = 11
+creditLbl.TextXAlignment = Enum.TextXAlignment.Left
+creditLbl.Parent = header
+UI.track(game:GetService("RunService").Heartbeat:Connect(function()
+	if not frame.Visible then return end
+	local t = os.clock() * 0.35
+	titleLbl.TextColor3 = Color3.fromHSV(t % 1, 0.75, 1)
+	creditLbl.TextColor3 = Color3.fromHSV((t + 0.5) % 1, 0.75, 1)
+end))
 
 local headerLine = Instance.new("Frame")
 headerLine.Size = UDim2.new(1, -20, 0, 1)
@@ -1426,9 +1577,6 @@ local function buildItemRow(parent, it, compact)
 		cl.Parent = ctr
 
 		useBtn = UI.makeBtn(ctr, "Use: OFF", UDim2.fromOffset(66, 22), nil, C.OFF, 10)
-		if it.craftable then
-			craftBtn = UI.makeBtn(ctr, "Craft: OFF", UDim2.fromOffset(72, 22), nil, C.OFF, 10)
-		end
 		modeBtn = UI.makeBtn(ctr, "Always", UDim2.fromOffset(78, 22), nil, C.OFF, 10)
 		durBox = UI.makeInput(ctr, UDim2.fromOffset(58, 22), (cfg.fallbackSec or 0) > 0 and tostring(cfg.fallbackSec) or "", tostring(it.defaultDur) .. "s")
 	end
@@ -1452,7 +1600,7 @@ local function buildItemRow(parent, it, compact)
 		end
 
 		if rem > 0 then
-			subLbl.Text = string.format("บัฟทำงานอยู่ • เหลือ %ds", rem)
+			subLbl.Text = rem == math.huge and "บัฟทำงานอยู่" or string.format("บัฟทำงานอยู่ • เหลือ ~%s", rem >= 3600 and (math.floor(rem / 3600) .. "h") or (rem >= 60 and (math.floor(rem / 60) .. "m") or (rem .. "s")))
 			subLbl.TextColor3 = Color3.fromRGB(130, 235, 180)
 		else
 			subLbl.Text = rt.blocked or rt.msg or STATE_TXT[rt.state or ""] or "พร้อมใช้งาน"
@@ -1703,12 +1851,15 @@ end
 -- ==========================================
 -- หน้า Event (XMAS)
 -- ==========================================
+local dropBtn
 local xmasToggleBtn, snowBtn, santaBtn, noRuneBtn, minInput, roundInput, xmasStatusLbl, evUseInfo
 do
 local xmasCard = UI.makeCard(P.Event, "XMAS EVENT AUTOMATION")
 xmasToggleBtn = UI.makeBtn(xmasCard, "XMAS Auto: OFF", UDim2.new(1, 0, 0, 34), nil, C.OFF, 12)
 local runeRow = UI.makeRow(xmasCard, 30)
 snowBtn, santaBtn, noRuneBtn = UI.rowBtns(runeRow, { { "Snow Rune", C.OFF }, { "Santa Rune", C.RED }, { "No Rune", C.OFF } }, 11)
+
+dropBtn = UI.makeBtn(xmasCard, "Collect Floor Drops: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
 
 local minRow = UI.makeRow(xmasCard, 28)
 local minLbl = Instance.new("TextLabel")
@@ -1769,7 +1920,7 @@ end
 -- ==========================================
 local itemActionLbl
 do
-local itemTop = UI.makeCard(P.Items, "ITEMS & POTIONS (Auto Use + Craft ทีละขวดเมื่อหมด)")
+local itemTop = UI.makeCard(P.Items, "ITEMS & POTIONS (เปิด Use = คราฟเองทีละขวดเมื่อหมด)")
 local itemSearch = UI.makeInput(itemTop, UDim2.new(1, 0, 0, 28), "", "ค้นหาชื่อไอเทม...")
 itemSearch.TextColor3 = C.TEXT
 
@@ -1830,42 +1981,7 @@ do
 local setCard = UI.makeCard(P.Settings, "GENERAL")
 afkBtn = UI.makeBtn(setCard, "Anti-AFK & Block Rejoin: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
 UI.makeInfoLbl(setCard, "Config: im_.vox/" .. tostring(LocalPlayer.UserId) .. ".json (+ _items.json)", C.MUTED)
-local dumpBtn = UI.makeBtn(setCard, "Copy Debug Info (boosts / packets)", UDim2.new(1, 0, 0, 30), nil, C.CARD2, 11)
-UI.makeInfoLbl(setCard, "UI เดิมสำรองไว้ที่ RaritySuite_OldUI_backup.lua", C.MUTED)
-
-local function buildDebugDump()
-	local lines = {}
-	local function add(s) table.insert(lines, s) end
-	add("== boosts ==")
-	for k, v in pairs(snapshotBoosts()) do add(tostring(k) .. " = " .. tostring(v)) end
-	add("== packets ==")
-	for ns, nsTbl in pairs(Packets) do
-		if type(nsTbl) == "table" and type(nsTbl.packets) == "table" then
-			local names = {}
-			for n in pairs(nsTbl.packets) do table.insert(names, tostring(n)) end
-			table.sort(names)
-			add(tostring(ns) .. ": " .. table.concat(names, ", "))
-		end
-	end
-	add("== use packet ==")
-	add("clientRemotes.useItem (direct)")
-	add("== items ==")
-	for _, it in ipairs(itemList) do
-		local c = ItemCfg[it.id]
-		add(string.format("%s | use=%s craft=%s mode=%s boost=%s base=%s dur=%s", it.id, tostring(c.use), tostring(c.craft), tostring(c.mode), tostring(c.boostKey), tostring(c.baseline), tostring(c.fallbackSec)))
-	end
-	return table.concat(lines, "\n")
-end
-
-dumpBtn.MouseButton1Click:Connect(function()
-	local ok, txt = pcall(buildDebugDump)
-	if not ok then txt = "dump error: " .. tostring(txt) end
-	print(txt)
-	local copied = false
-	if setclipboard then copied = pcall(setclipboard, txt) end
-	dumpBtn.Text = copied and "Copied!" or "Printed to console"
-	task.delay(1.5, function() dumpBtn.Text = "Copy Debug Info (boosts / packets)" end)
-end)
+UI.makeInfoLbl(setCard, "Rarity RNG  •  Made by VOXX", C.MUTED)
 end
 
 -- ==========================================
@@ -1955,6 +2071,12 @@ noRuneBtn.MouseButton1Click:Connect(function()
 	isCollectingTrip = false
 	roundsDone = 0
 	updateXmasButtons()
+end)
+
+dropBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoCollectDrops = not getgenv().AutoCollectDrops
+	dropBtn.Text = getgenv().AutoCollectDrops and "Collect Floor Drops: ON" or "Collect Floor Drops: OFF"
+	dropBtn.BackgroundColor3 = getgenv().AutoCollectDrops and C.ON or C.OFF
 end)
 
 xmasToggleBtn.MouseButton1Click:Connect(function()
@@ -2247,7 +2369,7 @@ cfgLbl.Parent = header
 local BOOL_KEYS = {
 	"AutoDungeonAll", "AutoJoinDungeon", "SmartDungeonDifficulty", "AutoLeaveIfWeak",
 	"AutoBuyOnlyUnowned", "AutoCrimsonLab", "AutoCraftLabPotions", "AutoDungeonUpgrades",
-	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop",
+	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop", "AutoCollectDrops",
 }
 
 -- ซิงก์ข้อความ/สีของปุ่มและช่องกรอกทั้งหมดให้ตรงกับค่าใน getgenv()
@@ -2267,6 +2389,7 @@ local function refreshAllButtons()
 	setBtn(thornBtn, "All Done -> Auto Thorn Rune", env.AutoThornRuneWhenDone, C.ON)
 	setBtn(afkBtn, "Anti-AFK & Block Rejoin", env.AntiAFKEnabled, C.ON)
 	setBtn(auraRollBtn, "Aura Roll", env.AutoRollAura, C.PURPLE)
+	setBtn(dropBtn, "Collect Floor Drops", env.AutoCollectDrops, C.ON)
 	modeBtn.Text = env.AutoBuyOnlyUnowned and "Traveling Mode: Only Unowned" or "Traveling Mode: Buy All In Stock"
 	modeBtn.BackgroundColor3 = env.AutoBuyOnlyUnowned and C.ORANGE or C.BLUE
 	qModeBtn.Text = env.LabOnlySelectedQueue and "After Queue: หยุด & ไป Prio 2" or "After Queue: อัปสายที่เหลือต่อ"
@@ -2935,6 +3058,15 @@ task.spawn(function()
 			xmasStatusLbl.Text = "Status: รอตัวละครโหลด..."
 			task.wait(0.5)
 			continue
+		end
+		-- Priority สูงสุด: เก็บกล่องที่ตกพื้นก่อน แล้วค่อยไปบ้าน/Rune
+		if getgenv().AutoCollectDrops then
+			local nDrops = collectAllDrops(xmasStatusLbl)
+			if nDrops > 0 then
+				atRune = false -- ออกจากจุด Rune แล้ว ให้วาร์ปกลับใหม่หลังเก็บเสร็จ
+				task.wait(0.1)
+				continue
+			end
 		end
 		if not xmasUsesRune() then
 			-- โหมด No Rune: เก็บของขวัญจากบ้านที่พร้อมรับวนไปเรื่อยๆ (ไม่สนค่า Min Presents / Collect Rounds)
