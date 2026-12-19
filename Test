@@ -25,14 +25,16 @@ local CirclesFolder = workspace:WaitForChild("Circles")
 -- สถานะ: "ผ่าน syntax" = เช็กไวยากรณ์แล้ว แต่ยังไม่ได้ทดสอบในเกม | "ทดสอบแล้ว" = ผู้ใช้ยืนยันในเกม
 -- ==========================================
 local BUILD = {
-	id = "b5",
+	id = "b7",
 	date = "2026-12-19",
 	notes = {
 		"b1 เก็บกล่องของขวัญที่ตกพื้น (Collect Floor Drops) - ผ่าน syntax, ยังไม่ทดสอบ",
 		"b2 Auto use ยิง useItem ตรง (ฐานจากสคริปต์ผู้ใช้) - ผู้ใช้เป็นคนเขียนเอง",
 		"b3 ลบปุ่ม Craft: เปิด Use แล้วคราฟเองทีละขวดเมื่อของหมด - ผ่าน syntax, ยังไม่ทดสอบ",
 		"b4 ข้ามคีย์ boost ภายใน (___P) + Debug dump แสดง potionData - ผ่าน syntax",
-		"b5 จับเวลาบัฟจาก potionUsed (รวมที่กดเอง) แทน client.boosts - ผ่าน syntax, ยังไม่ทดสอบ (รอ payload จริง)",
+		"b5 ฟัง potionUsed - ทดสอบแล้ว: packet ยิงมาจริง แต่ payload เป็น nil (ไม่บอกว่าใช้ตัวไหน/กี่วินาที) จึงยังพึ่งตัวนับจำนวนที่ลดลง + เวลาจาก potionData",
+		"b7 อ่านบัฟที่ใช้อยู่จาก PlayerGui.Main.Displays.TimeBoosts.<itemId> (นับที่กดเองแบบเรียลไทม์; เวลาเป็นค่าปัดเศษจากข้อความ) - ผ่าน syntax, ยังไม่ทดสอบ",
+		"b6 Debug dump เพิ่ม: คีย์ใน client (หาที่เก็บเวลาบัฟ) + label จับเวลาใน GUI (เช่น 3m/2m ของไอคอนบัฟ) - ผ่าน syntax, ยังไม่ทดสอบ",
 	},
 }
 print(string.format("[RaritySuite] build %s (%s)", BUILD.id, BUILD.date))
@@ -1015,9 +1017,49 @@ local function sendUse(itemId)
 	end)
 end
 
+-- ---------- อ่านบัฟที่ใช้อยู่จาก GUI ของเกม: PlayerGui.Main.Displays.TimeBoosts.<itemId>.Time ----------
+local function getTimeBoostsFolder()
+	local pg = LocalPlayer:FindFirstChild("PlayerGui")
+	local main = pg and pg:FindFirstChild("Main")
+	local displays = main and main:FindFirstChild("Displays")
+	return displays and displays:FindFirstChild("TimeBoosts")
+end
+
+-- "1h" / "26m" / "1h 5m" / "45s" / "1d" -> วินาที (เป็นค่าปัดเศษตามที่เกมโชว์)
+local function parseTimeText(t)
+	t = (tostring(t or ""):gsub("<[^>]+>", ""))
+	local total, found = 0, false
+	local mult = { d = 86400, h = 3600, m = 60, s = 1 }
+	for n, u in t:gmatch("(%d+)%s*([dhms])") do
+		total += tonumber(n) * mult[u]
+		found = true
+	end
+	return found and total or nil
+end
+
+-- คืน nil = ไม่มี GUI นี้ (ใช้วิธีสำรอง) | 0 = ไม่มีบัฟ | >0 = มีบัฟ (วินาทีโดยประมาณ)
+local function getGuiRemaining(it)
+	local folder = getTimeBoostsFolder()
+	if not folder then return nil end
+	local frame = folder:FindFirstChild(it.id)
+	if not frame then
+		local lid = it.id:lower()
+		for _, c in ipairs(folder:GetChildren()) do
+			if c.Name:lower() == lid then frame = c break end
+		end
+	end
+	if not frame then return 0 end
+	if frame:IsA("GuiObject") and not frame.Visible then return 0 end
+	local lbl = frame:FindFirstChild("Time", true)
+	local secs = lbl and lbl:IsA("TextLabel") and parseTimeText(lbl.Text) or nil
+	return secs or 1
+end
+
 function getItemRemainingSec(it)
 	-- หมายเหตุ: client.boosts เป็นค่ารวมตัวคูณทุกแหล่ง (ไม่มีเวลา) จึงไม่ใช้เป็นตัวจับเวลา
 	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	local guiRem = getGuiRemaining(it)
+	if guiRem ~= nil then return guiRem end -- ข้อมูลจริงจากเกม (นับที่กดเองด้วย)
 	local endClock = rt.endClock
 	if not endClock then
 		if not rt.lastUse then return 0 end
@@ -1709,7 +1751,7 @@ local function buildItemRow(parent, it, compact)
 		end
 
 		if rem > 0 then
-			subLbl.Text = rem == math.huge and "บัฟทำงานอยู่" or string.format("บัฟทำงานอยู่ • เหลือ %ds", rem)
+			subLbl.Text = rem == math.huge and "บัฟทำงานอยู่" or string.format("บัฟทำงานอยู่ • เหลือ ~%s", rem >= 3600 and (math.floor(rem / 3600) .. "h") or (rem >= 60 and (math.floor(rem / 60) .. "m") or (rem .. "s")))
 			subLbl.TextColor3 = Color3.fromRGB(130, 235, 180)
 		else
 			subLbl.Text = rt.blocked or rt.msg or STATE_TXT[rt.state or ""] or "พร้อมใช้งาน"
@@ -2126,6 +2168,58 @@ local function buildDebugDump()
 	end
 	add("== potionUsed payloads (ล่าสุด) ==")
 	for _, l in ipairs(potionUsedLog) do add(l) end
+	add("== TimeBoosts (GUI บัฟที่ใช้อยู่) ==")
+	pcall(function()
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local main = pg and pg:FindFirstChild("Main")
+		local displays = main and main:FindFirstChild("Displays")
+		local folder = displays and displays:FindFirstChild("TimeBoosts")
+		if not folder then add("(ไม่พบ PlayerGui.Main.Displays.TimeBoosts)") return end
+		for _, c in ipairs(folder:GetChildren()) do
+			local attrs = {}
+			for k, v in pairs(c:GetAttributes()) do table.insert(attrs, tostring(k) .. "=" .. tostring(v)) end
+			local kids = {}
+			for _, d in ipairs(c:GetDescendants()) do
+				local extra = (d:IsA("TextLabel") or d:IsA("TextButton")) and (" '" .. d.Text .. "'") or ((d:IsA("ValueBase")) and (" =" .. tostring(d.Value)) or "")
+				table.insert(kids, d.Name .. ":" .. d.ClassName .. extra)
+			end
+			add(string.format("%s [%s] vis=%s attrs{%s} kids{%s}", c.Name, c.ClassName, tostring(c:IsA("GuiObject") and c.Visible or "-"), table.concat(attrs, ","), table.concat(kids, "; ")))
+		end
+	end)
+	add("== client keys (ลึก 2 ชั้น) ==")
+	pcall(function()
+		local n = 0
+		for k, v in pairs(client) do
+			if n >= 120 then break end
+			n += 1
+			local sub = {}
+			if type(v) == "table" then
+				local m = 0
+				for k2 in pairs(v) do
+					m += 1
+					if m <= 25 then table.insert(sub, tostring(k2)) end
+				end
+				table.sort(sub)
+			end
+			add(tostring(k) .. " : " .. type(v) .. (#sub > 0 and (" { " .. table.concat(sub, ", ") .. " }") or ""))
+		end
+	end)
+	add("== GUI label ที่หน้าตาเป็นตัวจับเวลา ==")
+	pcall(function()
+		local pg = LocalPlayer:FindFirstChild("PlayerGui")
+		local n = 0
+		for _, o in ipairs(pg and pg:GetDescendants() or {}) do
+			if n >= 25 then break end
+			if (o:IsA("TextLabel") or o:IsA("TextButton")) and o.Text:gsub("<[^>]+>", ""):match("^%s*%d+[smh]%s*%d*[smh]?%s*$") then
+				n += 1
+				local img = ""
+				local par = o.Parent
+				local im = par and par:FindFirstChildWhichIsA("ImageLabel", true)
+				if im then img = tostring(im.Image) end
+				add(string.format("%s | text=%s | vis=%s | parentImage=%s", o:GetFullName(), o.Text:gsub("<[^>]+>", ""), tostring(o.Visible), img))
+			end
+		end
+	end)
 	add("== potionData (item -> fields) ==")
 	pcall(function()
 		for _, it in ipairs(itemList) do
