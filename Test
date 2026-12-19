@@ -20,6 +20,23 @@ local Auras = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Fea
 local MobsFolder = workspace:WaitForChild("Dungeons"):WaitForChild("Mobs")
 local CirclesFolder = workspace:WaitForChild("Circles")
 
+-- ==========================================
+-- BUILD INFO (เพิ่มรายการใหม่ทุกครั้งที่แก้ และเปลี่ยน id) | แสดงที่หัวหน้าต่าง + Settings + Debug dump
+-- สถานะ: "ผ่าน syntax" = เช็กไวยากรณ์แล้ว แต่ยังไม่ได้ทดสอบในเกม | "ทดสอบแล้ว" = ผู้ใช้ยืนยันในเกม
+-- ==========================================
+local BUILD = {
+	id = "b5",
+	date = "2026-12-19",
+	notes = {
+		"b1 เก็บกล่องของขวัญที่ตกพื้น (Collect Floor Drops) - ผ่าน syntax, ยังไม่ทดสอบ",
+		"b2 Auto use ยิง useItem ตรง (ฐานจากสคริปต์ผู้ใช้) - ผู้ใช้เป็นคนเขียนเอง",
+		"b3 ลบปุ่ม Craft: เปิด Use แล้วคราฟเองทีละขวดเมื่อของหมด - ผ่าน syntax, ยังไม่ทดสอบ",
+		"b4 ข้ามคีย์ boost ภายใน (___P) + Debug dump แสดง potionData - ผ่าน syntax",
+		"b5 จับเวลาบัฟจาก potionUsed (รวมที่กดเอง) แทน client.boosts - ผ่าน syntax, ยังไม่ทดสอบ (รอ payload จริง)",
+	},
+}
+print(string.format("[RaritySuite] build %s (%s)", BUILD.id, BUILD.date))
+
 getgenv().AutoDungeonAll = false
 getgenv().AutoJoinDungeon = false
 getgenv().SmartDungeonDifficulty = false
@@ -1429,10 +1446,10 @@ accentDot.Parent = header
 Instance.new("UICorner", accentDot).CornerRadius = UDim.new(1, 0)
 
 local titleLbl = Instance.new("TextLabel")
-titleLbl.Size = UDim2.fromOffset(200, 40)
+titleLbl.Size = UDim2.fromOffset(260, 40)
 titleLbl.Position = UDim2.fromOffset(30, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "Rarity Suite"
+titleLbl.Text = "Rarity Suite  •  build " .. BUILD.id
 titleLbl.TextColor3 = C.TEXT
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 14
@@ -2076,9 +2093,19 @@ UI.makeInfoLbl(setCard, "Config: im_.vox/" .. tostring(LocalPlayer.UserId) .. ".
 local dumpBtn = UI.makeBtn(setCard, "Copy Debug Info (boosts / packets)", UDim2.new(1, 0, 0, 30), nil, C.CARD2, 11)
 UI.makeInfoLbl(setCard, "UI เดิมสำรองไว้ที่ RaritySuite_OldUI_backup.lua", C.MUTED)
 
+local buildCard = UI.makeCard(P.Settings, "BUILD " .. BUILD.id .. " (" .. BUILD.date .. ")")
+for _, note in ipairs(BUILD.notes) do
+	local l = UI.makeInfoLbl(buildCard, note, C.MUTED, 30)
+	l.TextWrapped = true
+	l.TextTruncate = Enum.TextTruncate.None
+	l.TextYAlignment = Enum.TextYAlignment.Top
+end
+
 local function buildDebugDump()
 	local lines = {}
 	local function add(s) table.insert(lines, s) end
+	add("== build ==")
+	add(BUILD.id .. " " .. BUILD.date)
 	add("== boosts ==")
 	for k, v in pairs(snapshotBoosts()) do add(tostring(k) .. " = " .. tostring(v)) end
 	add("== packets ==")
