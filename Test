@@ -1085,7 +1085,7 @@ function processItemUse(it)
 
 	-- ถ้าของหมดและเปิด Craft ไว้ -> คราฟให้ทีละ 1 ขวดแล้วค่อยกดใช้
 	if getLabItemCount(it.id) < 1 then
-		if cfg.craft and it.craftable then
+		if it.craftable then -- ของหมด + เปิด Use อยู่ = คราฟเองอัตโนมัติ ทีละ 1 ขวด
 			itemUiHooks.status("Craft (1x): " .. it.name)
 			if trySmartCraft(it.rawId, 1, 0) then
 				rt.state = "crafting"
@@ -1099,7 +1099,7 @@ function processItemUse(it)
 			end
 		end
 		if getLabItemCount(it.id) < 1 then
-			rt.state = cfg.craft and "no-mat" or "empty"
+			rt.state = it.craftable and "no-mat" or "empty"
 			return false
 		end
 	end
@@ -1627,9 +1627,6 @@ local function buildItemRow(parent, it, compact)
 		cl.Parent = ctr
 
 		useBtn = UI.makeBtn(ctr, "Use: OFF", UDim2.fromOffset(66, 22), nil, C.OFF, 10)
-		if it.craftable then
-			craftBtn = UI.makeBtn(ctr, "Craft: OFF", UDim2.fromOffset(72, 22), nil, C.OFF, 10)
-		end
 		modeBtn = UI.makeBtn(ctr, "Always", UDim2.fromOffset(78, 22), nil, C.OFF, 10)
 		durBox = UI.makeInput(ctr, UDim2.fromOffset(58, 22), (cfg.fallbackSec or 0) > 0 and tostring(cfg.fallbackSec) or "", tostring(it.defaultDur) .. "s")
 	end
@@ -1973,7 +1970,7 @@ end
 -- ==========================================
 local itemActionLbl
 do
-local itemTop = UI.makeCard(P.Items, "ITEMS & POTIONS (Auto Use + Craft ทีละขวดเมื่อหมด)")
+local itemTop = UI.makeCard(P.Items, "ITEMS & POTIONS (เปิด Use = คราฟเองทีละขวดเมื่อหมด)")
 local itemSearch = UI.makeInput(itemTop, UDim2.new(1, 0, 0, 28), "", "ค้นหาชื่อไอเทม...")
 itemSearch.TextColor3 = C.TEXT
 
@@ -2065,7 +2062,15 @@ local function buildDebugDump()
 			local pd = d and d.potionData
 			if type(pd) == "table" then
 				local parts = {}
-				for k, v in pairs(pd) do table.insert(parts, tostring(k) .. "=" .. (type(v) == "table" and "{table}" or tostring(v))) end
+				local function dt(t, depth)
+					local o = {}
+					for k, v in pairs(t) do
+						table.insert(o, tostring(k) .. "=" .. ((type(v) == "table" and depth < 3) and dt(v, depth + 1) or tostring(v)))
+					end
+					table.sort(o)
+					return "{" .. table.concat(o, ",") .. "}"
+				end
+				for k, v in pairs(pd) do table.insert(parts, tostring(k) .. "=" .. (type(v) == "table" and dt(v, 1) or tostring(v))) end
 				table.sort(parts)
 				add(it.id .. " | " .. table.concat(parts, ", "))
 			end
