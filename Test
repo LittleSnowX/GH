@@ -796,7 +796,7 @@ end
 -- ITEMS: AUTO USE / AUTO CRAFT (ยิง Remote ตรง + คราฟทีละขวดเมื่อหมด)
 -- ==========================================
 local itemList, ItemCfg, itemRuntime, resetItemRuntime, snapshotBoosts
-local itemUiHooks, processItemUse, saveItemState, xmasUsesRune, getItemRemainingSec, handleManualUse
+local itemUiHooks, processItemUse, saveItemState, xmasUsesRune, getItemRemainingSec, handleManualUse, potionUsedLog
 local atRune, lastRuneName, isCollectingTrip, roundsDone = false, nil, false, 0
 do
 local ITEM_FOLDER = "im_.vox"
@@ -984,13 +984,9 @@ end
 
 -- ผู้เล่นกดใช้เอง (จำนวนลดโดยที่สคริปต์ไม่ได้ส่ง): เรียนรู้ boost + จำเวลาใช้
 function handleManualUse(it, before)
-	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	local rt = itemRuntime[it.id]
+	if rt.endClock and rt.endClock > os.clock() then return end -- potionUsed บอกเวลาจริงมาแล้ว
 	rt.lastUse = os.clock()
-	if not cfg.boostKey then
-		task.wait(0.8)
-		local key = learnBoostKey(it, before, snapshotBoosts())
-		if key then rt.msg = "เรียนรู้ boost: " .. key end
-	end
 end
 
 local function sendUse(itemId)
@@ -1003,14 +999,15 @@ local function sendUse(itemId)
 end
 
 function getItemRemainingSec(it)
+	-- หมายเหตุ: client.boosts เป็นค่ารวมตัวคูณทุกแหล่ง (ไม่มีเวลา) จึงไม่ใช้เป็นตัวจับเวลา
 	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
-	if cfg.boostKey then -- ค่าจริงจากเกม: นับรวมที่กดเอง/ซ้อนเวลา
-		local r = boostRemaining(readBoostValue(cfg.boostKey), cfg.baseline)
-		return r == math.huge and r or math.ceil(r)
+	local endClock = rt.endClock
+	if not endClock then
+		if not rt.lastUse then return 0 end
+		local dur = (cfg.fallbackSec and cfg.fallbackSec > 0) and cfg.fallbackSec or it.defaultDur
+		endClock = rt.lastUse + dur
 	end
-	if not rt.lastUse then return 0 end
-	local dur = (cfg.fallbackSec and cfg.fallbackSec > 0) and cfg.fallbackSec or it.defaultDur
-	return math.max(0, math.ceil((rt.lastUse + dur) - os.clock()))
+	return math.max(0, math.ceil(endClock - os.clock()))
 end
 
 local function isItemActive(it)
@@ -1024,6 +1021,7 @@ local function useItemOnce(it)
 	local before = getLabItemCount(it.id)
 	local snapBefore = snapshotBoosts()
 	rt.selfUse = os.clock()
+	rt.endClock = nil -- รอเวลาจริงจาก potionUsed (ถ้ามี) ไม่งั้นใช้ lastUse + เวลาของ item
 	local ok, err = sendUse(it.id)
 	if not ok then
 		rt.fail += 1
@@ -1053,12 +1051,6 @@ local function useItemOnce(it)
 	rt.lastUse = os.clock()
 	table.insert(rt.useTimes, rt.lastUse)
 
-	if not cfg.boostKey and not rt.learnTried then -- ใช้ครั้งแรก: เรียนรู้ว่า boost ตัวไหนเป็นของ item นี้
-		rt.learnTried = true
-		task.wait(0.8)
-		local key = learnBoostKey(it, snapBefore, snapshotBoosts())
-		rt.msg = key and ("เรียนรู้ boost: " .. key) or nil
-	end
 	return true
 end
 
@@ -1168,6 +1160,56 @@ local function loadItemState()
 	end
 end
 loadItemState()
+
+-- ---------- ฟัง potionUsed จากเซิร์ฟ: รู้ทุกครั้งที่มีการใช้ (รวมที่กดเอง) ----------
+potionUsedLog = {}
+local function dumpVal(v, depth)
+	if type(v) ~= "table" or depth > 3 then return tostring(v) end
+	local o = {}
+	for k, x in pairs(v) do table.insert(o, tostring(k) .. "=" .. dumpVal(x, depth + 1)) end
+	table.sort(o)
+	return "{" .. table.concat(o, ",") .. "}"
+end
+
+local function scanUsed(v, depth, found)
+	if depth > 3 then return end
+	if type(v) == "string" then
+		if itemById[v] then found.id = found.id or v end
+	elseif type(v) == "number" then
+		if v > 1e11 then found.endAt = found.endAt or (v / 1000)
+		elseif v > 1e9 then found.endAt = found.endAt or v end
+	elseif type(v) == "table" then
+		for k, x in pairs(v) do
+			if type(k) == "string" and itemById[k] then found.id = found.id or k end
+			if type(x) == "number" and type(k) == "string" and (k == "time" or k == "duration" or k == "left" or k == "remaining") and x > 0 and x < 1e6 then
+				found.dur = found.dur or x
+			end
+			scanUsed(x, depth + 1, found)
+		end
+	end
+end
+
+local function onPotionUsed(payload)
+	table.insert(potionUsedLog, dumpVal(payload, 0))
+	if #potionUsedLog > 8 then table.remove(potionUsedLog, 1) end
+	local found = {}
+	scanUsed(payload, 0, found)
+	local it = found.id and itemById[found.id]
+	if not it then return end
+	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	local remaining
+	if found.endAt then remaining = found.endAt - workspace:GetServerTimeNow()
+	elseif found.dur then remaining = found.dur
+	else remaining = (cfg.fallbackSec and cfg.fallbackSec > 0) and cfg.fallbackSec or it.defaultDur end
+	rt.lastUse = os.clock()
+	rt.endClock = os.clock() + math.max(0, remaining)
+end
+
+pcall(function()
+	Packets.clientRemotes.packets.potionUsed.listen(function(payload)
+		pcall(onPotionUsed, payload)
+	end)
+end)
 end
 
 -- ==========================================
@@ -2055,6 +2097,8 @@ local function buildDebugDump()
 		local c = ItemCfg[it.id]
 		add(string.format("%s | use=%s craft=%s mode=%s boost=%s base=%s dur=%s", it.id, tostring(c.use), tostring(c.craft), tostring(c.mode), tostring(c.boostKey), tostring(c.baseline), tostring(c.fallbackSec)))
 	end
+	add("== potionUsed payloads (ล่าสุด) ==")
+	for _, l in ipairs(potionUsedLog) do add(l) end
 	add("== potionData (item -> fields) ==")
 	pcall(function()
 		for _, it in ipairs(itemList) do
