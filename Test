@@ -1,0 +1,3292 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local NetworkClient = game:GetService("NetworkClient")
+local CoreGui = game:GetService("CoreGui")
+local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local client = require(ReplicatedStorage:WaitForChild("Data")).client
+local Utils = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Utils"))
+local Bignum = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Bignum"))
+local Packets = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Packets"))
+local Dungeons = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Features"):WaitForChild("Dungeons"))
+local Merchants = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Features"):WaitForChild("Merchants"))
+local Items = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Features"):WaitForChild("Items"))
+local CrimsonLab = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Features"):WaitForChild("CrimsonLab"))
+local Upgrades = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Features"):WaitForChild("Upgrades"))
+local Auras = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Features"):WaitForChild("Auras"))
+local MobsFolder = workspace:WaitForChild("Dungeons"):WaitForChild("Mobs")
+local CirclesFolder = workspace:WaitForChild("Circles")
+
+getgenv().AutoDungeonAll = false
+getgenv().AutoJoinDungeon = false
+getgenv().SmartDungeonDifficulty = false
+getgenv().AutoLeaveIfWeak = false
+getgenv().AutoBuyOnlyUnowned = false
+getgenv().AutoCrimsonLab = false
+getgenv().AutoCraftLabPotions = false
+getgenv().AutoDungeonUpgrades = false
+getgenv().AutoThornRuneWhenDone = false
+getgenv().AntiAFKEnabled = false
+getgenv().AutoBuyMerchants = {}
+getgenv().LabPriorityQueue = getgenv().LabPriorityQueue or {}
+getgenv().LabOnlySelectedQueue = false
+getgenv().AutoRollAura = false
+getgenv().SelectedAuraDices = getgenv().SelectedAuraDices or {}
+getgenv().AutoXmasLoop = false
+getgenv().AutoCollectDrops = false
+getgenv().XmasSelectedRune = getgenv().XmasSelectedRune or "Santa"
+getgenv().MinPresentsThreshold = getgenv().MinPresentsThreshold or 10000000
+getgenv().CollectRoundsPerTrip = getgenv().CollectRoundsPerTrip or 3
+
+local DAMAGE_RATIO_REQUIRED = 0.25
+local WEAK_DUNGEON_COOLDOWN = 60
+local POST_COLLECT_WAIT = 3.2
+
+local function applyRejoinServiceLock(state)
+	pcall(function()
+		for _, module in ipairs(getloadedmodules and getloadedmodules() or {}) do
+			if module.Name == "RejoinService" then
+				local req = require(module)
+				if type(req) == "table" then
+					req.teleporting = state
+					if state and type(req.isTeleporting) == "function" then
+						req:isTeleporting()
+					end
+				end
+			end
+		end
+	end)
+end
+
+if not getgenv().DungeonAntiAFKLoaded then
+	getgenv().DungeonAntiAFKLoaded = true
+	if getconnections then
+		pcall(function()
+			local replicator = NetworkClient:FindFirstChild("ClientReplicator")
+			if replicator then
+				for _, conn in ipairs(getconnections(replicator.AncestryChanged)) do
+					if conn.Disable then conn:Disable() end
+				end
+			end
+			for _, conn in ipairs(getconnections(LocalPlayer.Idled)) do
+				if conn.Disable then conn:Disable() end
+			end
+		end)
+	end
+
+	LocalPlayer.Idled:Connect(function()
+		if not getgenv().AntiAFKEnabled then return end
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end)
+
+	task.spawn(function()
+		while task.wait(20) do
+			if getgenv().AntiAFKEnabled then
+				applyRejoinServiceLock(true)
+				pcall(function()
+					Packets.clientRemotes.packets.onActivity.send()
+				end)
+			end
+		end
+	end)
+end
+
+local SUFFIX_POWERS = {
+	k = 3, m = 6, b = 9, t = 12,
+	qa = 15, qi = 18, sx = 21, sp = 24, oc = 27, no = 30,
+	dc = 33, ud = 36, dd = 39, td = 42, qad = 45, qid = 48,
+	sxd = 51, spd = 54, ocd = 57, nod = 60, vg = 63,
+}
+
+local function parseShortNumber(str)
+	if type(str) == "number" then return str end
+	if type(str) == "table" then
+		local ok, num = pcall(function() return Bignum.toNumber(str) end)
+		if ok and num then return num end
+		str = tostring(str)
+	end
+	if type(str) ~= "string" then return 0 end
+	local clean = str:gsub(",", ""):gsub("%s+", "")
+	local direct = tonumber(clean)
+	if direct then return direct end
+	local numPart, sufPart = clean:match("^([%d%.]+)(%a+)$")
+	if numPart and sufPart then
+		local base = tonumber(numPart) or 0
+		local pow = SUFFIX_POWERS[sufPart:lower()]
+		if pow then return base * (10 ^ pow) end
+	end
+	return 0
+end
+
+local function formatShortNum(num)
+	if not num then return "?" end
+	if num >= 1e12 then return string.format("%.2fT", num / 1e12) end
+	if num >= 1e9 then return string.format("%.2fB", num / 1e9) end
+	if num >= 1e6 then return string.format("%.2fM", num / 1e6) end
+	if num >= 1e3 then return string.format("%.1fK", num / 1e3) end
+	return tostring(math.floor(num))
+end
+
+local function isGuiActuallyVisible(guiObj)
+	local cur = guiObj
+	while cur and cur ~= game do
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		elseif cur:IsA("ScreenGui") and not cur.Enabled then
+			return false
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local cachedDmgLabel = nil
+local lastKnownDmg = 0
+local lastKnownDmgStr = "?"
+
+local DMG_RESCAN_INTERVAL = 3 -- สแกนทั้ง PlayerGui ได้อย่างมากทุก 3 วินาที
+local lastDmgScan = -math.huge
+
+local function getPlayerDamage()
+	if cachedDmgLabel and cachedDmgLabel.Parent and isGuiActuallyVisible(cachedDmgLabel) then
+		local cleanText = cachedDmgLabel.Text:gsub("<[^>]+>", "")
+		local raw = cleanText:match("^%s*Damage:%s*([%d%.%a%+%-]+)")
+		if raw then
+			local val = parseShortNumber(raw)
+			if val > 0 then
+				lastKnownDmg = val
+				lastKnownDmgStr = raw
+				return val, raw
+			end
+		end
+	end
+	if os.clock() - lastDmgScan < DMG_RESCAN_INTERVAL then
+		return lastKnownDmg, lastKnownDmgStr
+	end
+	lastDmgScan = os.clock()
+	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if pGui then
+		for _, obj in ipairs(pGui:GetDescendants()) do
+			if obj:IsA("TextLabel") and isGuiActuallyVisible(obj) then
+				local cleanText = obj.Text:gsub("<[^>]+>", "")
+				local raw = cleanText:match("^%s*Damage:%s*([%d%.%a%+%-]+)")
+				if raw then
+					local val = parseShortNumber(raw)
+					if val > 0 then
+						cachedDmgLabel = obj
+						lastKnownDmg = val
+						lastKnownDmgStr = raw
+						return val, raw
+					end
+				end
+			end
+		end
+	end
+	return lastKnownDmg, lastKnownDmgStr
+end
+
+local function getCurrentPresents()
+	local ok, text = pcall(function()
+		local amt = LocalPlayer.PlayerGui.Main.Displays.PresentDisplay.Holder.Amount
+		if amt:IsA("TextLabel") or amt:IsA("TextButton") then
+			return amt.Text
+		end
+		local inner = amt:FindFirstChildWhichIsA("TextLabel", true)
+		return inner and inner.Text or nil
+	end)
+	if ok and text then
+		local cleaned = text:gsub("<[^>]+>", ""):gsub(",", ""):match("([%d%.]+%s*%a*)")
+		if cleaned then return parseShortNumber(cleaned) end
+	end
+	return nil
+end
+
+local function canAffordMerchantCost(merchantType, costAmount)
+	local costNum = parseShortNumber(costAmount)
+	if costNum <= 0 then return true end
+	local pathStr = tostring(merchantType and merchantType.cost_config and merchantType.cost_config.path or "")
+	local isPresents = pathStr:lower():find("present") ~= nil
+	if isPresents then
+		local curPresents = getCurrentPresents()
+		if curPresents ~= nil then
+			return curPresents >= costNum
+		end
+	end
+	if pathStr ~= "" then
+		local ok, affordable = pcall(function()
+			local sig = Utils.fromPath(client, merchantType.cost_config.path)
+			local val = sig and sig()
+			if val ~= nil then
+				return Bignum.gte(val, costAmount)
+			end
+			return true
+		end)
+		if ok then return affordable end
+	end
+	return true
+end
+
+local JOIN_COOLDOWN = 4
+local SCAN_MERCHANT_INTERVAL = 1.0
+local SCAN_LAB_INTERVAL = 1.2
+local SCAN_UPGRADE_INTERVAL = 0.8
+local ROLL_AURA_INTERVAL = 0.35 -- พักขั้นต่ำหลังสุ่มสำเร็จ (วินาที)
+local ROLL_ACK_TIMEOUT = 1.5 -- รอให้จำนวน Dice ลดลงเพื่อยืนยันว่าเซิร์ฟรับคำสั่งแล้ว
+local ROLL_BACKOFF_MAX = 5 -- เพดานเวลาพักเมื่อเซิร์ฟไม่ตอบรับติดๆ กัน
+
+local TRAVELING_MERCHANTS = {}
+local NORMAL_MERCHANTS = {}
+pcall(function()
+	for id in pairs(Merchants:getAllTravelingTypes()) do
+		local key = tostring(id)
+		table.insert(TRAVELING_MERCHANTS, key)
+		getgenv().AutoBuyMerchants[key] = false
+	end
+	for id in pairs(Merchants:getAllTypes()) do
+		local key = tostring(id)
+		table.insert(NORMAL_MERCHANTS, key)
+		getgenv().AutoBuyMerchants[key] = false
+	end
+end)
+table.sort(TRAVELING_MERCHANTS)
+table.sort(NORMAL_MERCHANTS)
+
+local weakDungeonCooldowns = {}
+
+local IGNORE_DROP_KEYS = {
+	item = true, id = true, name = true, chance = true, weight = true,
+	amount = true, min = true, max = true, count = true, quantity = true,
+	rarity = true, type = true, category = true
+}
+
+local function extractDropsRecursive(tbl, outSet, depth)
+	if type(tbl) ~= "table" or depth > 3 then return end
+	for k, v in pairs(tbl) do
+		if type(k) == "string" and not IGNORE_DROP_KEYS[k:lower()] then
+			outSet[k:lower()] = true
+		end
+		if type(v) == "string" then
+			outSet[v:lower()] = true
+		elseif type(v) == "table" then
+			local explicitId = v.item or v.id
+			if explicitId then
+				outSet[tostring(explicitId):lower()] = true
+			else
+				extractDropsRecursive(v, outSet, depth + 1)
+			end
+		end
+	end
+end
+
+local dungeonList = {}
+for id, info in pairs(Dungeons:getAll()) do
+	local dropSet = {}
+	extractDropsRecursive(info.drops, dropSet, 0)
+	table.insert(dungeonList, {
+		id = id,
+		name = tostring(info.name or ("Dungeon " .. tostring(id))),
+		order = tonumber(id) or 999,
+		drops = dropSet,
+	})
+end
+table.sort(dungeonList, function(a, b) return a.order < b.order end)
+
+local selectedIdx = 1
+local function getSelectedDungeon()
+	return dungeonList[selectedIdx]
+end
+
+local function getChar()
+	return LocalPlayer.Character
+end
+
+local function getHRP()
+	local char = getChar()
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+	local char = getChar()
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function isCharacterFrozen()
+	local hrp = getHRP()
+	local hum = getHumanoid()
+	if not hrp or not hum then return true end
+	if hrp.Anchored or hum.WalkSpeed <= 0 or hum.PlatformStand then return true end
+	return false
+end
+
+local function parseHP(val)
+	if val == nil then return 0 end
+	if type(val) == "number" then return val end
+	return parseShortNumber(val)
+end
+
+local function isMobAlive(slot)
+	if not slot or not slot.Parent then return false end
+	local mobId = slot:GetAttribute("Mob")
+	if not mobId or mobId == "" or mobId == 0 then return false end
+	if parseHP(slot:GetAttribute("HP")) <= 0 then return false end
+	local charModel = slot:FindFirstChild("Character")
+	if charModel and charModel:GetAttribute("Dead") == true then return false end
+	return true
+end
+
+local function getMobMaxOrCurrentHP(slot)
+	return math.max(parseHP(slot:GetAttribute("MaxHP")), parseHP(slot:GetAttribute("HP")))
+end
+
+local function getMobPos(slot)
+	local charModel = slot:FindFirstChild("Character")
+	local mobHRP = charModel and charModel:FindFirstChild("HumanoidRootPart")
+	if mobHRP then return mobHRP.CFrame * CFrame.new(0, 0, 4) end
+	return slot.CFrame * CFrame.new(0, 0, 4)
+end
+
+local function getOwnedAmount(itemId)
+	local count = 0
+	pcall(function()
+		local inv = client.inventory
+		if not inv then return end
+		for _, box in ipairs({ inv.items, inv.potions, inv.fruits, inv }) do
+			if box then
+				local entry = box[tostring(itemId)] or box[itemId]
+				if type(entry) == "function" then
+					local val = tonumber(entry()) or 0
+					if val > count then count = val end
+				elseif type(entry) == "number" then
+					if entry > count then count = entry end
+				elseif type(entry) == "table" then
+					local amt = entry.amount or entry.count or entry.quantity
+					if type(amt) == "function" then amt = amt() end
+					if tonumber(amt) and tonumber(amt) > count then count = tonumber(amt) end
+				end
+			end
+		end
+	end)
+	return count
+end
+
+local function getLabItemCount(itemId)
+	local owned = 0
+	pcall(function()
+		if client.items and client.items[itemId] then
+			owned = math.round(Bignum.toNumber(Bignum.toBN(client.items[itemId]())))
+		end
+	end)
+	return owned
+end
+
+local diceList = {}
+pcall(function()
+	for diceKey, diceData in pairs(Auras._dices or {}) do
+		local itemInfo = diceData.item and Items:get(diceData.item)
+		table.insert(diceList, {
+			key = tostring(diceKey),
+			rawKey = diceKey,
+			item = diceData.item,
+			name = tostring((itemInfo and itemInfo.name) or diceKey),
+			order = tonumber(itemInfo and itemInfo.order) or 999,
+			multi = tonumber(diceData.multi) or 0,
+		})
+	end
+end)
+table.sort(diceList, function(a, b)
+	if a.order ~= b.order then return a.order < b.order end
+	return a.name < b.name
+end)
+
+local function isResearchUnlocked(id, data)
+	if type(data.unlock) == "function" then
+		local ok, unlocked = pcall(data.unlock, client)
+		if ok and not unlocked then return false end
+	elseif data.unlock == false then
+		return false
+	end
+	local prev = data.previous
+	if prev then
+		if type(prev) == "table" then
+			local reqId, reqLvl = prev[1], prev[2] or 1
+			local curPrev = client.crimsonLab.researches[reqId] and client.crimsonLab.researches[reqId]() or 0
+			if curPrev < reqLvl then return false end
+		else
+			local curPrev = client.crimsonLab.researches[prev] and client.crimsonLab.researches[prev]() or 0
+			if curPrev <= 0 then return false end
+		end
+	end
+	return true
+end
+
+local function getOrderedLabTargets()
+	local allUnmaxedMap = {}
+	local allUnmaxedList = {}
+	for id, data in pairs(CrimsonLab:getAll()) do
+		local curLvl = client.crimsonLab.researches[id] and math.floor(client.crimsonLab.researches[id]()) or 0
+		local maxLvl = data.levels and #data.levels or 0
+		if curLvl < maxLvl and isResearchUnlocked(id, data) then
+			local entry = { id = tostring(id), rawId = id, data = data, curLvl = curLvl, maxLvl = maxLvl }
+			allUnmaxedMap[tostring(id)] = entry
+			table.insert(allUnmaxedList, entry)
+		end
+	end
+	table.sort(allUnmaxedList, function(a, b)
+		return tostring(a.data.name or a.id) < tostring(b.data.name or b.id)
+	end)
+	local ordered = {}
+	local addedSet = {}
+	for _, qId in ipairs(getgenv().LabPriorityQueue) do
+		local key = tostring(qId)
+		if allUnmaxedMap[key] and not addedSet[key] then
+			table.insert(ordered, allUnmaxedMap[key])
+			addedSet[key] = true
+		end
+	end
+	if getgenv().LabOnlySelectedQueue and #getgenv().LabPriorityQueue > 0 then
+		return ordered
+	end
+	for _, entry in ipairs(allUnmaxedList) do
+		if not addedSet[entry.id] then
+			table.insert(ordered, entry)
+			addedSet[entry.id] = true
+		end
+	end
+	return ordered
+end
+
+local function isCrimsonLabAllDone()
+	if tostring(client.crimsonLab.current() or "") ~= "" then return false end
+	return #getOrderedLabTargets() == 0
+end
+
+local function isDungeonUpgradesAllDone()
+	local allMaxed = true
+	pcall(function()
+		for typeName, typeData in pairs(Upgrades:getAllTypes()) do
+			local pathStr = tostring(typeData.cost_config and typeData.cost_config.path or ""):lower()
+			if (tostring(typeName):lower():find("dungeon") or pathStr:find("dungeon")) and typeData.upgrades and client.upgrades and client.upgrades[typeName] then
+				for upgId, upgData in pairs(typeData.upgrades) do
+					local upgSignal = client.upgrades[typeName][upgId]
+					if upgSignal then
+						local curLvl = upgSignal()
+						local maxCap = upgData.cap(curLvl, client)
+						local reqOk = (not upgData.requirement) or upgData.requirement(client)
+						local unlockOk = (not upgData.unlock) or upgData.unlock(client)
+						if reqOk and unlockOk and curLvl < maxCap then
+							allMaxed = false
+							return
+						end
+					end
+				end
+			end
+		end
+	end)
+	return allMaxed
+end
+
+local function collectMissingLabItems(itemId, neededAmount, outTable, depth)
+	depth = depth or 0
+	if depth > 5 then return end
+	local owned = getLabItemCount(itemId)
+	if owned >= neededAmount then return end
+	outTable[tostring(itemId):lower()] = tostring(itemId)
+	local missing = neededAmount - owned
+	local recipe = nil
+	pcall(function() recipe = Items:getCraft(itemId) end)
+	if type(recipe) == "table" then
+		for subId, perCraftAmt in pairs(recipe) do
+			collectMissingLabItems(subId, missing * perCraftAmt, outTable, depth + 1)
+		end
+	end
+end
+
+local function findBestDungeonForLab()
+	local targets = getOrderedLabTargets()
+	if #targets == 0 then return nil, nil end
+	local topTarget = targets[1]
+	local missingItems = {}
+	local firstMissingName = nil
+	local nextLvlData = topTarget.data.levels[topTarget.curLvl + 1]
+	if nextLvlData and nextLvlData.req then
+		for itemId, reqAmt in pairs(nextLvlData.req) do
+			collectMissingLabItems(itemId, reqAmt, missingItems, 0)
+			if not firstMissingName and getLabItemCount(itemId) < reqAmt then
+				local info = Items:get(itemId)
+				firstMissingName = info and info.name or tostring(itemId)
+			end
+		end
+	end
+	local targetLabel = tostring(topTarget.data.name or topTarget.id)
+	local now = os.clock()
+	local bestIdx, bestScore, matchedItemName = nil, 0, nil
+	for idx = #dungeonList, 1, -1 do
+		local dun = dungeonList[idx]
+		if not (weakDungeonCooldowns[tostring(dun.id)] and now < weakDungeonCooldowns[tostring(dun.id)]) then
+			local score, sampleItem = 0, nil
+			for lowerId, origId in pairs(missingItems) do
+				if dun.drops[lowerId] then
+					score += 1
+					if not sampleItem then
+						local info = Items:get(origId)
+						sampleItem = info and info.name or origId
+					end
+				end
+			end
+			if score > bestScore then
+				bestScore = score
+				bestIdx = idx
+				matchedItemName = string.format("[%s] หา %s", targetLabel, tostring(sampleItem))
+			end
+		end
+	end
+	if not bestIdx then
+		for idx = #dungeonList, 1, -1 do
+			local dun = dungeonList[idx]
+			if not (weakDungeonCooldowns[tostring(dun.id)] and now < weakDungeonCooldowns[tostring(dun.id)]) and next(missingItems) ~= nil then
+				bestIdx = idx
+				matchedItemName = string.format("[%s] หา %s", targetLabel, tostring(firstMissingName or "ของวิจัย"))
+				break
+			end
+		end
+	end
+	if not bestIdx then
+		for idx, dun in ipairs(dungeonList) do
+			if not (weakDungeonCooldowns[tostring(dun.id)] and now < weakDungeonCooldowns[tostring(dun.id)]) then
+				bestIdx = idx
+				matchedItemName = "พักดันสูง->ฟาร์มCoins"
+				break
+			end
+		end
+	end
+	return bestIdx, matchedItemName
+end
+
+local lastAnyCraft = 0 -- เวลาที่สั่งคราฟล่าสุด (ใช้แยก 'จำนวนลดเพราะคราฟ' ออกจาก 'กดใช้เอง')
+local function trySmartCraft(targetItemId, neededAmount, depth)
+	depth = depth or 0
+	if depth > 6 then return false end
+	local owned = getLabItemCount(targetItemId)
+	if owned >= neededAmount then return false end
+	local recipe = nil
+	pcall(function() recipe = Items:getCraft(targetItemId) end)
+	if type(recipe) ~= "table" or next(recipe) == nil then return false end
+	local missing = neededAmount - owned
+	local canCraftNow = true
+	for subId, perCraftAmt in pairs(recipe) do
+		if getLabItemCount(subId) < perCraftAmt then
+			canCraftNow = false
+			if trySmartCraft(subId, missing * perCraftAmt, depth + 1) then return true end
+		end
+	end
+	if canCraftNow then
+		lastAnyCraft = os.clock()
+		pcall(function()
+			Packets.inventory.packets.requestCraft.send({ craft = targetItemId, max = false })
+		end)
+		return true
+	end
+	return false
+end
+
+local function getHouseInfoText(house)
+	local holder = house:FindFirstChild("Holder")
+	local info = holder and holder:FindFirstChild("Info")
+	if not info then return "" end
+	if info:IsA("TextLabel") or info:IsA("TextButton") then return tostring(info.Text or "") end
+	local label = info:FindFirstChildWhichIsA("TextLabel", true)
+	return label and tostring(label.Text or "") or ""
+end
+
+local function isHouseReady(house)
+	return getHouseInfoText(house):lower():find("rewards are ready!") ~= nil
+end
+
+local function getReadyHouses()
+	local ready, total = {}, 0
+	for _, child in ipairs(CirclesFolder:GetChildren()) do
+		if child.Name:lower():find("christmashouse") then
+			total += 1
+			if isHouseReady(child) then table.insert(ready, child) end
+		end
+	end
+	table.sort(ready, function(a, b) return a.Name < b.Name end)
+	return ready, total
+end
+
+local function getHouseTouchPart(house)
+	if house:IsA("BasePart") then return house end
+	return house:FindFirstChild("Circle") or house:FindFirstChild("Touch") or house:FindFirstChild("Main") or house.PrimaryPart or house:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function collectHouse(hrp, house)
+	local part = getHouseTouchPart(house)
+	if not hrp or not part then return end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = part.CFrame * CFrame.new(0, 3, 0)
+	end)
+	task.wait(0.15)
+	if firetouchinterest then
+		pcall(function()
+			firetouchinterest(hrp, part, 0)
+			task.wait(0.05)
+			firetouchinterest(hrp, part, 1)
+		end)
+	end
+	local prompt = house:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled and fireproximityprompt then pcall(fireproximityprompt, prompt) end
+	local click = house:FindFirstChildWhichIsA("ClickDetector", true)
+	if click and fireclickdetector then pcall(fireclickdetector, click) end
+end
+
+local function waitUntilUnfrozen(maxWait, statusLbl, houseName, round, maxRounds)
+	local startTime = os.clock()
+	local wasFrozen = false
+	local roundTxt = maxRounds and string.format("%d/%d", round, maxRounds) or tostring(round)
+	task.wait(0.25)
+	while (os.clock() - startTime) < maxWait do
+		if not getgenv().AutoXmasLoop then return end
+		if isCharacterFrozen() then
+			wasFrozen = true
+			if statusLbl then
+				statusLbl.Text = string.format("[รอบ %s] เก็บ %s แล้ว\nตัวละครชะงักอยู่... (%.1fs)", roundTxt, houseName, os.clock() - startTime)
+			end
+		else
+			if wasFrozen then
+				task.wait(0.15)
+				return
+			end
+			if statusLbl then
+				statusLbl.Text = string.format("[รอบ %s] เก็บ %s แล้ว\nรอคูลดาวน์รับของ (%.1fs)", roundTxt, houseName, math.max(0, maxWait - (os.clock() - startTime)))
+			end
+		end
+		task.wait(0.1)
+	end
+end
+
+local function getSelectedRuneBuyPart()
+	local runeName = getgenv().XmasSelectedRune
+	if runeName ~= "Santa" and runeName ~= "Snow" then
+		return nil, "None"
+	end
+	local buttons = workspace:FindFirstChild("Buttons")
+	local runeModel = buttons and buttons:FindFirstChild(runeName)
+	local buyPart = runeModel and (runeModel:FindFirstChild("Buy") or runeModel.PrimaryPart or runeModel:FindFirstChildWhichIsA("BasePart", true))
+	return buyPart, runeName
+end
+
+local function warpToRuneOnce(hrp, buyPart)
+	if hrp and buyPart then
+		pcall(function()
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.CFrame = buyPart.CFrame * CFrame.new(0, 3, 0)
+			if firetouchinterest then
+				firetouchinterest(hrp, buyPart, 0)
+				task.wait(0.05)
+				firetouchinterest(hrp, buyPart, 1)
+			end
+		end)
+		return true
+	end
+	return false
+end
+
+
+-- ==========================================
+-- เก็บกล่องของขวัญที่ตกพื้น: workspace.Presents.Drops (ทำก่อนไปเก็บบ้าน)
+-- ==========================================
+local DROP_MAX_TRIES = 3 -- กล่องที่ลองแล้วไม่หาย (เก็บไม่ได้) จะข้าม ไม่วนซ้ำ
+local DROP_BATCH_MAX = 25 -- เก็บต่อรอบไม่เกินนี้ แล้วกลับไปเช็กสถานะลูปใหม่
+local dropTries = setmetatable({}, { __mode = "k" })
+
+local function getDropPart(drop)
+	if drop:IsA("BasePart") then return drop end
+	return (drop:IsA("Model") and drop.PrimaryPart) or drop:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- Folder -> เจาะลงไป | Model ที่มี Part ตรงๆ / BasePart -> นับเป็น 1 กล่อง | Model ที่มีแต่ Model ย่อย -> เจาะลงไป
+local function gatherDrops(inst, out, depth)
+	if depth > 4 then return end
+	for _, child in ipairs(inst:GetChildren()) do
+		if child:IsA("BasePart") then
+			table.insert(out, child)
+		elseif child:IsA("Model") then
+			local hasPart = false
+			for _, c in ipairs(child:GetChildren()) do
+				if c:IsA("BasePart") then hasPart = true break end
+			end
+			if hasPart then
+				table.insert(out, child)
+			else
+				gatherDrops(child, out, depth + 1)
+			end
+		elseif child:IsA("Folder") then
+			gatherDrops(child, out, depth + 1)
+		end
+	end
+end
+
+local function getFloorDrops()
+	local presentsFolder = workspace:FindFirstChild("Presents")
+	local dropsFolder = presentsFolder and presentsFolder:FindFirstChild("Drops")
+	local out = {}
+	if dropsFolder then gatherDrops(dropsFolder, out, 0) end
+	return out
+end
+
+local function collectDrop(hrp, drop)
+	local part = getDropPart(drop)
+	if not hrp or not part then return end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = part.CFrame * CFrame.new(0, 2, 0)
+	end)
+	task.wait(0.08)
+	if firetouchinterest then
+		pcall(function()
+			firetouchinterest(hrp, part, 0)
+			task.wait(0.03)
+			firetouchinterest(hrp, part, 1)
+		end)
+	end
+	local prompt = drop:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled and fireproximityprompt then pcall(fireproximityprompt, prompt) end
+	local click = drop:FindFirstChildWhichIsA("ClickDetector", true)
+	if click and fireclickdetector then pcall(fireclickdetector, click) end
+end
+
+-- คืนจำนวนกล่องที่ลงมือเก็บในรอบนี้ (0 = ไม่มีให้เก็บ)
+local function collectAllDrops(statusLbl)
+	local hrp = getHRP()
+	if not hrp then return 0 end
+	local list = {}
+	for _, d in ipairs(getFloorDrops()) do
+		if (dropTries[d] or 0) < DROP_MAX_TRIES and getDropPart(d) then table.insert(list, d) end
+	end
+	if #list == 0 then return 0 end
+	table.sort(list, function(a, b)
+		return (getDropPart(a).Position - hrp.Position).Magnitude < (getDropPart(b).Position - hrp.Position).Magnitude
+	end)
+	local done = 0
+	for i, drop in ipairs(list) do
+		if done >= DROP_BATCH_MAX or not getgenv().AutoXmasLoop or not getgenv().AutoCollectDrops then break end
+		if drop.Parent then
+			local h = getHRP()
+			if not h then break end
+			dropTries[drop] = (dropTries[drop] or 0) + 1
+			if statusLbl then
+				statusLbl.Text = string.format("เก็บกล่องของขวัญที่ตกพื้น (%d/%d)\n(ทำก่อนไปเก็บบ้าน)", i, #list)
+			end
+			collectDrop(h, drop)
+			done += 1
+			task.wait(0.12)
+		end
+	end
+	return done
+end
+
+-- ==========================================
+-- ITEMS: AUTO USE / AUTO CRAFT (ยิง Remote ตรง + คราฟทีละขวดเมื่อหมด)
+-- ==========================================
+local itemList, ItemCfg, itemRuntime, resetItemRuntime, snapshotBoosts
+local itemUiHooks, processItemUse, saveItemState, xmasUsesRune, getItemRemainingSec, handleManualUse
+local atRune, lastRuneName, isCollectingTrip, roundsDone = false, nil, false, 0
+do
+local ITEM_FOLDER = "im_.vox"
+local ITEM_FILE = ITEM_FOLDER .. "/" .. tostring(LocalPlayer.UserId) .. "_items.json"
+local ITEM_USE_GRACE = 3
+local ITEM_BREAKER_WINDOW = 120
+local ITEM_BREAKER_MAX = 6
+
+local itemFsOk = type(writefile) == "function" and type(readfile) == "function"
+	and type(isfile) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
+
+function xmasUsesRune()
+	local r = getgenv().XmasSelectedRune
+	return r == "Santa" or r == "Snow"
+end
+
+local function isRollingRune()
+	return getgenv().AutoXmasLoop == true and xmasUsesRune() and atRune
+end
+
+local function parseDescDuration(desc)
+	local d = tostring(desc or ""):lower()
+	local mins = tonumber(d:match("(%d+)%s*min"))
+	if mins then return mins * 60 end
+	local hrs = tonumber(d:match("(%d+)%s*hour"))
+	if hrs then return hrs * 3600 end
+	local secs = tonumber(d:match("(%d+)%s*sec"))
+	if secs then return secs end
+	return 180
+end
+
+local FRUIT_IDS = {
+	apple = true, banana = true, blueberry = true, watermelon = true, strawberry = true,
+}
+local EVENT_IDS = {
+	candycane = true, hotchocolate = true, marshmallow = true,
+	peppermint = true, goldencookie = true, goldencandycane = true,
+}
+
+itemList = {}
+local itemById = {}
+pcall(function()
+	for id, data in pairs(Items:getAll()) do
+		local key = tostring(id)
+		local lkey = key:lower()
+		local isEvent = EVENT_IDS[lkey] == true or tostring(data.gradient or ""):lower():sub(1, 5) == "event"
+		local isFruit = FRUIT_IDS[lkey] == true
+		local isPotion = (not isEvent) and (not isFruit) and tostring(data.name or key):lower():find("potion", 1, true) ~= nil
+
+		if data.usable and data.potionData and not data.chestData then
+			local entry = {
+				id = key,
+				rawId = id,
+				name = tostring(data.name or key),
+				image = type(data.image) == "string" and data.image or "",
+				order = tonumber(data.order) or 999,
+				defaultDur = (type(data.potionData) == "table" and tonumber(data.potionData.time)) or parseDescDuration(data.desc),
+				event = isEvent,
+				fruit = isFruit,
+				potion = isPotion,
+				eventRune = (lkey == "marshmallow" or lkey == "peppermint"),
+				craftable = false,
+			}
+			pcall(function()
+				local recipe = Items:getCraft(id)
+				entry.craftable = type(recipe) == "table" and next(recipe) ~= nil
+			end)
+			table.insert(itemList, entry)
+			itemById[key] = entry
+		end
+	end
+end)
+table.sort(itemList, function(a, b)
+	local ra = a.event and 0 or (a.fruit and 1 or (a.potion and 2 or 3))
+	local rb = b.event and 0 or (b.fruit and 1 or (b.potion and 2 or 3))
+	if ra ~= rb then return ra < rb end
+	if a.order ~= b.order then return a.order < b.order end
+	return a.name < b.name
+end)
+
+
+ItemCfg, itemRuntime = {}, {}
+for _, it in ipairs(itemList) do
+	ItemCfg[it.id] = {
+		use = false,
+		craft = false,
+		mode = it.event and "rune" or "always",
+		fallbackSec = 0,
+	}
+	itemRuntime[it.id] = { fail = 0, nextTry = 0, lastUse = nil, useTimes = {} }
+end
+
+function resetItemRuntime(it)
+	local rt = itemRuntime[it.id]
+	rt.fail, rt.nextTry, rt.useTimes = 0, 0, {}
+	rt.blocked, rt.msg = nil, nil
+end
+
+function snapshotBoosts()
+	local snap = {}
+	pcall(function()
+		for name, sig in pairs(client.boosts) do
+			local ok, v = pcall(sig)
+			if ok and tostring(name):sub(1, 1) ~= "_" then snap[tostring(name)] = v end -- ข้ามคีย์ภายใน เช่น ___P
+		end
+	end)
+	return snap
+end
+
+-- ---------- อ่านเวลาบัฟจริงจาก client.boosts (นับรวมที่เรากดเองด้วย) ----------
+local function normKey(x)
+	return (tostring(x):lower():gsub("[^%w]", ""))
+end
+
+local function readBoostValue(key)
+	local v = nil
+	pcall(function()
+		local sig = client.boosts and client.boosts[key]
+		if type(sig) == "function" then v = sig() end
+	end)
+	return v
+end
+
+local function boostChanged(a, b)
+	if type(a) == "table" or type(b) == "table" then
+		local ok, ea = pcall(function() return HttpService:JSONEncode(a) end)
+		local ok2, eb = pcall(function() return HttpService:JSONEncode(b) end)
+		return not (ok and ok2 and ea == eb)
+	end
+	return a ~= b
+end
+
+-- คืนเวลาที่เหลือ (วินาที) | math.huge = ทำงานอยู่แต่ไม่รู้เวลา | 0 = หมดผล
+local function boostRemaining(v, baseline, depth)
+	depth = depth or 0
+	if v == nil then return 0 end
+	if type(v) == "boolean" then return v and math.huge or 0 end
+	if type(v) == "number" then
+		local now = workspace:GetServerTimeNow()
+		if v > 1e11 then return math.max(0, v / 1000 - now) end -- end time เป็น ms
+		if v > 1e9 then return math.max(0, v - now) end -- end time เป็นวินาที
+		if baseline ~= nil then return (v ~= baseline) and math.huge or 0 end
+		return (v ~= 0) and math.huge or 0
+	end
+	if type(v) == "table" and depth < 2 then
+		for _, f in ipairs({ "endTime", "endsAt", "expires", "expire", "expiry", "finish", "time" }) do
+			if type(v[f]) == "number" then return boostRemaining(v[f], nil, depth + 1) end
+		end
+		return next(v) ~= nil and math.huge or 0
+	end
+	return 0
+end
+
+-- เทียบ snapshot ก่อน/หลังใช้ เพื่อหาว่า boost ตัวไหนคือของ item นี้
+local function learnBoostKey(it, before, after)
+	local cfg = ItemCfg[it.id]
+	local changed = {}
+	for k, v in pairs(after) do
+		if boostChanged(before[k], v) then table.insert(changed, k) end
+	end
+	local key
+	if #changed == 1 then
+		key = changed[1]
+	elseif #changed > 1 then
+		local nid, nname = normKey(it.id), normKey(it.name)
+		local matches = {}
+		for _, k in ipairs(changed) do
+			local nk = normKey(k)
+			if nk ~= "" and (nk == nid or nk == nname or nk:find(nid, 1, true) or nid:find(nk, 1, true)) then
+				table.insert(matches, k)
+			end
+		end
+		if #matches == 1 then key = matches[1] end
+	end
+	if not key then return nil end
+	if boostRemaining(after[key], before[key]) <= 0 then return nil end
+	for otherId, oc in pairs(ItemCfg) do
+		if otherId ~= it.id and oc.boostKey == key then return nil end -- ใช้ร่วมกับ item อื่น แยกไม่ได้
+	end
+	cfg.boostKey = key
+	local b = before[key]
+	cfg.baseline = (type(b) == "number" or type(b) == "boolean") and b or nil
+	return key
+end
+
+-- ผู้เล่นกดใช้เอง (จำนวนลดโดยที่สคริปต์ไม่ได้ส่ง): เรียนรู้ boost + จำเวลาใช้
+function handleManualUse(it, before)
+	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	rt.lastUse = os.clock()
+	if not cfg.boostKey then
+		task.wait(0.8)
+		local key = learnBoostKey(it, before, snapshotBoosts())
+		if key then rt.msg = "เรียนรู้ boost: " .. key end
+	end
+end
+
+local function sendUse(itemId)
+	return pcall(function()
+		Packets.clientRemotes.packets.useItem.send({
+			item = itemId,
+			amount = 1,
+		})
+	end)
+end
+
+function getItemRemainingSec(it)
+	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	if cfg.boostKey then -- ค่าจริงจากเกม: นับรวมที่กดเอง/ซ้อนเวลา
+		local r = boostRemaining(readBoostValue(cfg.boostKey), cfg.baseline)
+		return r == math.huge and r or math.ceil(r)
+	end
+	if not rt.lastUse then return 0 end
+	local dur = (cfg.fallbackSec and cfg.fallbackSec > 0) and cfg.fallbackSec or it.defaultDur
+	return math.max(0, math.ceil((rt.lastUse + dur) - os.clock()))
+end
+
+local function isItemActive(it)
+	local rt = itemRuntime[it.id]
+	if rt.lastUse and os.clock() - rt.lastUse < ITEM_USE_GRACE then return true end
+	return getItemRemainingSec(it) > 0
+end
+
+local function useItemOnce(it)
+	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	local before = getLabItemCount(it.id)
+	local snapBefore = snapshotBoosts()
+	rt.selfUse = os.clock()
+	local ok, err = sendUse(it.id)
+	if not ok then
+		rt.fail += 1
+		rt.nextTry = os.clock() + math.min(30, 2 ^ rt.fail)
+		rt.msg = "ส่งไม่สำเร็จ: " .. tostring(err)
+		return false
+	end
+
+	local acked = false
+	local t0 = os.clock()
+	while os.clock() - t0 < 1.5 do
+		task.wait(0.1)
+		if getLabItemCount(it.id) < before then
+			acked = true
+			break
+		end
+	end
+	if not acked then
+		rt.fail += 1
+		rt.nextTry = os.clock() + math.min(30, 2 ^ rt.fail)
+		rt.msg = string.format("จำนวนไม่ลด (x%d)", rt.fail)
+		return false
+	end
+
+	rt.fail = 0
+	rt.msg = nil
+	rt.lastUse = os.clock()
+	table.insert(rt.useTimes, rt.lastUse)
+
+	if not cfg.boostKey and not rt.learnTried then -- ใช้ครั้งแรก: เรียนรู้ว่า boost ตัวไหนเป็นของ item นี้
+		rt.learnTried = true
+		task.wait(0.8)
+		local key = learnBoostKey(it, snapBefore, snapshotBoosts())
+		rt.msg = key and ("เรียนรู้ boost: " .. key) or nil
+	end
+	return true
+end
+
+itemUiHooks = { status = function(_) end }
+
+function processItemUse(it)
+	local cfg, rt = ItemCfg[it.id], itemRuntime[it.id]
+	if not cfg.use then
+		rt.state = nil
+		return false
+	end
+	if cfg.mode == "rune" and not isRollingRune() then
+		rt.state = "wait-rune"
+		return false
+	end
+	if os.clock() < (rt.nextTry or 0) then
+		rt.state = "backoff"
+		return false
+	end
+	if isItemActive(it) then
+		rt.state = "active"
+		return false
+	end
+
+	-- ถ้าของหมดและเปิด Craft ไว้ -> คราฟให้ทีละ 1 ขวดแล้วค่อยกดใช้
+	if getLabItemCount(it.id) < 1 then
+		if cfg.craft and it.craftable then
+			itemUiHooks.status("Craft (1x): " .. it.name)
+			if trySmartCraft(it.rawId, 1, 0) then
+				rt.state = "crafting"
+				task.wait(0.45)
+				if getLabItemCount(it.id) < 1 then
+					return true -- คราฟวัตถุดิบขั้นกลางสำเร็จ รอบถัดไปจะคราฟต่อจนครบ
+				end
+			else
+				rt.state = "no-mat"
+				return false
+			end
+		end
+		if getLabItemCount(it.id) < 1 then
+			rt.state = cfg.craft and "no-mat" or "empty"
+			return false
+		end
+	end
+
+	local now = os.clock()
+	for i = #rt.useTimes, 1, -1 do
+		if now - rt.useTimes[i] > ITEM_BREAKER_WINDOW then table.remove(rt.useTimes, i) end
+	end
+	if #rt.useTimes >= ITEM_BREAKER_MAX then
+		cfg.use = false
+		rt.blocked = "ใช้ถี่ผิดปกติ ปิด Use ให้แล้ว"
+		rt.state = "blocked"
+		return false
+	end
+
+	itemUiHooks.status("Use (1x): " .. it.name)
+	local done = useItemOnce(it)
+	rt.state = done and "used" or "backoff"
+	return done
+end
+
+local itemLastSig = nil
+function saveItemState(force)
+	if not itemFsOk then return end
+	local items, sigParts = {}, {}
+	for _, it in ipairs(itemList) do
+		local c = ItemCfg[it.id]
+		table.insert(items, { id = it.id, use = c.use, craft = c.craft, mode = c.mode, fallbackSec = c.fallbackSec, boostKey = c.boostKey, baseline = c.baseline })
+		table.insert(sigParts, table.concat({ it.id, tostring(c.use), tostring(c.craft), tostring(c.mode), tostring(c.fallbackSec), tostring(c.boostKey), tostring(c.baseline) }, ","))
+	end
+	local sig = table.concat(sigParts, "|")
+	if not force and sig == itemLastSig then return end
+	local okEnc, encoded = pcall(function()
+		return HttpService:JSONEncode({ version = 2, items = items })
+	end)
+	if not okEnc then return end
+	local okWrite = pcall(function()
+		if not isfolder(ITEM_FOLDER) then makefolder(ITEM_FOLDER) end
+		writefile(ITEM_FILE, encoded)
+	end)
+	if okWrite then itemLastSig = sig end
+end
+
+local function loadItemState()
+	if not itemFsOk then return end
+	local okFile, exists = pcall(isfile, ITEM_FILE)
+	if not (okFile and exists) then return end
+	local okRead, raw = pcall(readfile, ITEM_FILE)
+	if not okRead or type(raw) ~= "string" then return end
+	local okDec, data = pcall(function() return HttpService:JSONDecode(raw) end)
+	if not okDec or type(data) ~= "table" then return end
+	if type(data.items) == "table" then
+		for _, e in ipairs(data.items) do
+			local cfg = type(e) == "table" and ItemCfg[tostring(e.id)] or nil
+			if cfg then
+				if type(e.use) == "boolean" then cfg.use = e.use end
+				if type(e.craft) == "boolean" then cfg.craft = e.craft end
+				if e.mode == "rune" or e.mode == "always" then cfg.mode = e.mode end
+				if type(e.fallbackSec) == "number" and e.fallbackSec >= 0 then cfg.fallbackSec = e.fallbackSec end
+				if type(e.boostKey) == "string" and e.boostKey ~= "" then
+					cfg.boostKey = e.boostKey
+					if type(e.baseline) == "number" or type(e.baseline) == "boolean" then cfg.baseline = e.baseline end
+				end
+			end
+		end
+	end
+end
+loadItemState()
+end
+
+-- ==========================================
+-- UI (ดีไซน์ใหม่: sidebar + แยกหน้า)   UI เดิมสำรองไว้ที่ RaritySuite_OldUI_backup.lua
+-- ==========================================
+local C = {
+	BG = Color3.fromRGB(13, 15, 23),
+	CARD = Color3.fromRGB(23, 26, 39),
+	CARD2 = Color3.fromRGB(30, 34, 50),
+	STROKE = Color3.fromRGB(44, 50, 72),
+	OFF = Color3.fromRGB(42, 47, 66),
+	ON = Color3.fromRGB(38, 166, 104),
+	BLUE = Color3.fromRGB(62, 128, 238),
+	RED = Color3.fromRGB(205, 70, 86),
+	PURPLE = Color3.fromRGB(134, 90, 216),
+	ORANGE = Color3.fromRGB(224, 140, 42),
+	ACCENT = Color3.fromRGB(122, 140, 255),
+	TEXT = Color3.fromRGB(236, 241, 255),
+	MUTED = Color3.fromRGB(150, 161, 190),
+}
+
+-- connection ที่ผูกกับ UserInputService ต้องตัดทิ้งเมื่อรันสคริปต์ซ้ำ
+local UI = {}
+UI.uiConns = {}
+function UI.track(conn)
+	table.insert(UI.uiConns, conn)
+	return conn
+end
+
+UI.layoutCounter = setmetatable({}, { __mode = "k" })
+function UI.nextOrder(parent)
+	local n = (UI.layoutCounter[parent] or 0) + 1
+	UI.layoutCounter[parent] = n
+	return n
+end
+
+function UI.styleCornerStroke(obj, radius, strokeColor)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 8)
+	c.Parent = obj
+	if strokeColor then
+		local st = Instance.new("UIStroke")
+		st.Color = strokeColor
+		st.Thickness = 1
+		st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		st.Parent = obj
+		return st
+	end
+	return nil
+end
+
+function UI.makeBtn(parent, text, size, pos, bgColor, textSize)
+	local btn = Instance.new("TextButton")
+	btn.Size = size
+	btn.Position = pos or UDim2.new()
+	btn.BackgroundColor3 = bgColor or C.OFF
+	btn.Text = text
+	btn.TextColor3 = C.TEXT
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = textSize or 11
+	btn.AutoButtonColor = false
+	btn.BorderSizePixel = 0
+	btn.LayoutOrder = UI.nextOrder(parent)
+	btn.Parent = parent
+	local st = UI.styleCornerStroke(btn, 7, C.STROKE)
+	btn.MouseEnter:Connect(function() st.Color = C.ACCENT end)
+	btn.MouseLeave:Connect(function()
+		st.Color = C.STROKE
+		st.Thickness = 1
+	end)
+	btn.MouseButton1Down:Connect(function() st.Thickness = 2 end)
+	btn.MouseButton1Up:Connect(function() st.Thickness = 1 end)
+	return btn
+end
+
+function UI.makeInput(parent, size, text, placeholder)
+	local tb = Instance.new("TextBox")
+	tb.Size = size
+	tb.BackgroundColor3 = C.BG
+	tb.TextColor3 = Color3.fromRGB(255, 225, 130)
+	tb.PlaceholderColor3 = C.MUTED
+	tb.Font = Enum.Font.GothamBold
+	tb.TextSize = 11
+	tb.PlaceholderText = placeholder or ""
+	tb.Text = text or ""
+	tb.ClearTextOnFocus = false
+	tb.BorderSizePixel = 0
+	tb.LayoutOrder = UI.nextOrder(parent)
+	tb.Parent = parent
+	UI.styleCornerStroke(tb, 7, C.STROKE)
+	return tb
+end
+
+function UI.makeSectionLabel(parent, text)
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, 0, 0, 14)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = text
+	lbl.TextColor3 = C.ACCENT
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 10
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.LayoutOrder = UI.nextOrder(parent)
+	lbl.Parent = parent
+	return lbl
+end
+
+function UI.makeInfoLbl(parent, text, color, height)
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.new(1, 0, 0, height or 16)
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextColor3 = color or C.MUTED
+	l.Font = Enum.Font.Gotham
+	l.TextSize = 11
+	l.TextTruncate = Enum.TextTruncate.AtEnd
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.LayoutOrder = UI.nextOrder(parent)
+	l.Parent = parent
+	return l
+end
+
+function UI.makeCard(parent, title)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BackgroundColor3 = C.CARD
+	card.BorderSizePixel = 0
+	card.LayoutOrder = UI.nextOrder(parent)
+	card.Parent = parent
+	UI.styleCornerStroke(card, 10, C.STROKE)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 10)
+	pad.PaddingBottom = UDim.new(0, 10)
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = card
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 8)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = card
+	if title then UI.makeSectionLabel(card, title) end
+	return card
+end
+
+function UI.makeRow(parent, height)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, height or 30)
+	row.BackgroundTransparency = 1
+	row.BorderSizePixel = 0
+	row.LayoutOrder = UI.nextOrder(parent)
+	row.Parent = parent
+	local list = Instance.new("UIListLayout")
+	list.FillDirection = Enum.FillDirection.Horizontal
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.VerticalAlignment = Enum.VerticalAlignment.Center
+	list.Parent = row
+	return row
+end
+
+-- ปุ่มเรียงแถว: specs = { {text, color, weight}, ... } กว้างตามน้ำหนัก
+function UI.rowBtns(row, specs, textSize)
+	local total, n = 0, #specs
+	for _, sp in ipairs(specs) do total += sp[3] or 1 end
+	local out = {}
+	for i, sp in ipairs(specs) do
+		local frac = (sp[3] or 1) / total
+		out[i] = UI.makeBtn(row, sp[1], UDim2.new(frac, -6 * (n - 1) * frac, 1, 0), nil, sp[2], textSize or 11)
+	end
+	return table.unpack(out)
+end
+
+-- ---------- ScreenGui + หน้าต่างหลัก ----------
+local parentGui = (gethui and gethui()) or CoreGui
+for _, oldName in ipairs({ "AutoDungeonFullUI", "AutoMerchantBuyUI", "DungeonDebugTP", "XmasEventLoopUI", "XmasSuiteUI" }) do
+	local old = parentGui:FindFirstChild(oldName)
+	if old then old:Destroy() end
+end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "AutoDungeonFullUI"
+sg.ResetOnSpawn = false
+sg.Parent = parentGui
+sg.Destroying:Connect(function()
+	for _, c in ipairs(UI.uiConns) do pcall(function() c:Disconnect() end) end
+end)
+
+local vpSize = Vector2.new(1280, 720)
+pcall(function() vpSize = workspace.CurrentCamera.ViewportSize end)
+local WIN_W = math.clamp(vpSize.X - 24, 420, 620)
+local WIN_H = math.clamp(vpSize.Y - 90, 260, 392)
+
+local frame = Instance.new("Frame")
+frame.Name = "Window"
+frame.AnchorPoint = Vector2.new(0.5, 0)
+frame.Size = UDim2.fromOffset(WIN_W, WIN_H)
+frame.Position = UDim2.new(0.5, 0, 0, 68)
+frame.BackgroundColor3 = C.BG
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = sg
+UI.styleCornerStroke(frame, 12, C.STROKE)
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 40)
+header.BackgroundTransparency = 1
+header.Parent = frame
+
+do
+local accentDot = Instance.new("Frame")
+accentDot.Size = UDim2.fromOffset(8, 8)
+accentDot.Position = UDim2.fromOffset(14, 16)
+accentDot.BackgroundColor3 = C.ACCENT
+accentDot.BorderSizePixel = 0
+accentDot.Parent = header
+Instance.new("UICorner", accentDot).CornerRadius = UDim.new(1, 0)
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.fromOffset(200, 40)
+titleLbl.Position = UDim2.fromOffset(30, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "Rarity Suite"
+titleLbl.TextColor3 = C.TEXT
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 14
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = header
+
+local headerLine = Instance.new("Frame")
+headerLine.Size = UDim2.new(1, -20, 0, 1)
+headerLine.Position = UDim2.new(0, 10, 0, 40)
+headerLine.BackgroundColor3 = C.STROKE
+headerLine.BorderSizePixel = 0
+headerLine.Parent = frame
+
+local sideLine = Instance.new("Frame")
+sideLine.Size = UDim2.new(0, 1, 1, -58)
+sideLine.Position = UDim2.new(0, 118, 0, 48)
+sideLine.BackgroundColor3 = C.STROKE
+sideLine.BorderSizePixel = 0
+sideLine.Parent = frame
+end
+
+local side = Instance.new("Frame")
+side.Size = UDim2.new(0, 104, 1, -56)
+side.Position = UDim2.fromOffset(8, 48)
+side.BackgroundTransparency = 1
+side.Parent = frame
+local sideList = Instance.new("UIListLayout")
+sideList.Padding = UDim.new(0, 4)
+sideList.SortOrder = Enum.SortOrder.LayoutOrder
+sideList.Parent = side
+
+local content = Instance.new("Frame")
+content.Size = UDim2.new(1, -132, 1, -56)
+content.Position = UDim2.fromOffset(126, 48)
+content.BackgroundTransparency = 1
+content.ClipsDescendants = true
+content.Parent = frame
+
+-- ลากหน้าต่างด้วยแถบหัว (ใช้ได้ทั้งเมาส์/ทัช)
+function UI.makeDraggable(handle, target)
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragInput = true, input
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = target.Position
+		end
+	end)
+	UI.track(UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input == dragInput then
+			local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+	UI.track(UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end))
+end
+UI.makeDraggable(header, frame)
+
+-- ---------- ระบบหน้า (sidebar) ----------
+UI.pages, UI.navButtons = {}, {}
+
+function UI.makePage(name)
+	local page = Instance.new("ScrollingFrame")
+	page.Name = name
+	page.Size = UDim2.fromScale(1, 1)
+	page.BackgroundTransparency = 1
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 4
+	page.ScrollBarImageColor3 = C.STROKE
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.CanvasSize = UDim2.new()
+	page.ScrollingDirection = Enum.ScrollingDirection.Y
+	page.Visible = false
+	page.Parent = content
+	local pad = Instance.new("UIPadding")
+	pad.PaddingRight = UDim.new(0, 8)
+	pad.PaddingBottom = UDim.new(0, 6)
+	pad.Parent = page
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 8)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = page
+	UI.pages[name] = page
+	return page
+end
+
+function UI.showPage(name)
+	for pname, page in pairs(UI.pages) do
+		page.Visible = pname == name
+		local nb = UI.navButtons[pname]
+		if nb then
+			local on = pname == name
+			nb.btn.BackgroundTransparency = on and 0 or 1
+			nb.btn.TextColor3 = on and C.TEXT or C.MUTED
+			nb.bar.Visible = on
+		end
+	end
+end
+
+function UI.makeNav(name, label)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, 32)
+	b.BackgroundColor3 = C.CARD2
+	b.BackgroundTransparency = 1
+	b.Text = "  " .. label
+	b.TextXAlignment = Enum.TextXAlignment.Left
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 12
+	b.TextColor3 = C.MUTED
+	b.AutoButtonColor = false
+	b.BorderSizePixel = 0
+	b.LayoutOrder = UI.nextOrder(side)
+	b.Parent = side
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.fromOffset(3, 16)
+	bar.Position = UDim2.new(0, 0, 0.5, -8)
+	bar.BackgroundColor3 = C.ACCENT
+	bar.BorderSizePixel = 0
+	bar.Visible = false
+	bar.Parent = b
+	Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+	UI.navButtons[name] = { btn = b, bar = bar }
+	b.MouseButton1Click:Connect(function() UI.showPage(name) end)
+end
+
+local P = {}
+P.Dungeon = UI.makePage("Dungeon")
+P.Lab = UI.makePage("Lab")
+P.Shop = UI.makePage("Shop")
+P.Aura = UI.makePage("Aura")
+P.Event = UI.makePage("Event")
+P.Items = UI.makePage("Items")
+P.Settings = UI.makePage("Settings")
+UI.makeNav("Dungeon", "Dungeon")
+UI.makeNav("Lab", "Lab & Upgrade")
+UI.makeNav("Shop", "Shop")
+UI.makeNav("Aura", "Aura")
+UI.makeNav("Event", "Event (XMAS)")
+UI.makeNav("Items", "Items & Potions")
+UI.makeNav("Settings", "Settings")
+
+-- ---------- แถว item (จัดระเบียบใหม่ คลีนและอ่านง่าย) ----------
+local itemRowRefreshers = {}
+local STATE_TXT = {
+	["wait-rune"] = "รอสุ่ม Rune",
+	active = "บัฟกำลังทำงาน",
+	empty = "ของหมด",
+	["no-mat"] = "วัตถุดิบคราฟไม่พอ",
+	crafting = "กำลังคราฟ 1 ขวด...",
+	backoff = "รอลองใหม่",
+	used = "เพิ่งกดใช้",
+}
+
+local function refreshAllItemRows()
+	for _, f in ipairs(itemRowRefreshers) do pcall(f) end
+end
+
+local function buildItemRow(parent, it, compact)
+	local cfg = ItemCfg[it.id]
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, compact and 46 or 66)
+	row.BackgroundColor3 = C.CARD2
+	row.BorderSizePixel = 0
+	row.LayoutOrder = UI.nextOrder(parent)
+	row.Parent = parent
+	UI.styleCornerStroke(row, 9, C.STROKE)
+
+	local iconSize = compact and 32 or 44
+	local icon = Instance.new("ImageLabel")
+	icon.Size = UDim2.fromOffset(iconSize, iconSize)
+	icon.Position = UDim2.fromOffset(8, compact and 7 or 11)
+	icon.BackgroundColor3 = C.BG
+	icon.BorderSizePixel = 0
+	icon.Image = it.image
+	icon.ScaleType = Enum.ScaleType.Fit
+	icon.Parent = row
+	UI.styleCornerStroke(icon, 8, C.STROKE)
+	local textX = iconSize + 18
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(1, -(textX + (compact and 138 or 66)), 0, 16)
+	nameLbl.Position = UDim2.fromOffset(textX, compact and 6 or 7)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Text = it.name
+	nameLbl.TextColor3 = C.TEXT
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.TextSize = 12
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLbl.Parent = row
+
+	local amtBadge = Instance.new("TextLabel")
+	amtBadge.Size = UDim2.fromOffset(50, 16)
+	amtBadge.Position = UDim2.new(1, compact and -138 or -58, 0, compact and 6 or 7)
+	amtBadge.BackgroundColor3 = C.BG
+	amtBadge.TextColor3 = C.MUTED
+	amtBadge.Font = Enum.Font.GothamBold
+	amtBadge.TextSize = 10
+	amtBadge.BorderSizePixel = 0
+	amtBadge.Parent = row
+	UI.styleCornerStroke(amtBadge, 5, C.STROKE)
+
+	local subLbl = Instance.new("TextLabel")
+	subLbl.Size = UDim2.new(1, -(textX + (compact and 88 or 10)), 0, 14)
+	subLbl.Position = UDim2.fromOffset(textX, compact and 24 or 23)
+	subLbl.BackgroundTransparency = 1
+	subLbl.Text = ""
+	subLbl.TextColor3 = C.MUTED
+	subLbl.Font = Enum.Font.Gotham
+	subLbl.TextSize = 10
+	subLbl.TextXAlignment = Enum.TextXAlignment.Left
+	subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	subLbl.Parent = row
+
+	local useBtn, craftBtn, modeBtn, durBox
+	if compact then
+		useBtn = UI.makeBtn(row, "Use: OFF", UDim2.fromOffset(76, 26), UDim2.new(1, -84, 0, 10), C.OFF, 10)
+	else
+		local ctr = Instance.new("Frame")
+		ctr.Size = UDim2.new(1, -(textX + 8), 0, 22)
+		ctr.Position = UDim2.fromOffset(textX, 39)
+		ctr.BackgroundTransparency = 1
+		ctr.Parent = row
+		local cl = Instance.new("UIListLayout")
+		cl.FillDirection = Enum.FillDirection.Horizontal
+		cl.Padding = UDim.new(0, 5)
+		cl.SortOrder = Enum.SortOrder.LayoutOrder
+		cl.Parent = ctr
+
+		useBtn = UI.makeBtn(ctr, "Use: OFF", UDim2.fromOffset(66, 22), nil, C.OFF, 10)
+		if it.craftable then
+			craftBtn = UI.makeBtn(ctr, "Craft: OFF", UDim2.fromOffset(72, 22), nil, C.OFF, 10)
+		end
+		modeBtn = UI.makeBtn(ctr, "Always", UDim2.fromOffset(78, 22), nil, C.OFF, 10)
+		durBox = UI.makeInput(ctr, UDim2.fromOffset(58, 22), (cfg.fallbackSec or 0) > 0 and tostring(cfg.fallbackSec) or "", tostring(it.defaultDur) .. "s")
+	end
+
+	local function refresh()
+		local owned = getLabItemCount(it.id)
+		local rt = itemRuntime[it.id]
+		local rem = getItemRemainingSec(it)
+		amtBadge.Text = "x" .. Utils.short(owned)
+		amtBadge.TextColor3 = owned > 0 and Color3.fromRGB(130, 240, 175) or C.MUTED
+
+		useBtn.Text = cfg.use and "Use: ON" or "Use: OFF"
+		useBtn.BackgroundColor3 = cfg.use and C.ON or C.OFF
+		if craftBtn then
+			craftBtn.Text = cfg.craft and "Craft: ON" or "Craft: OFF"
+			craftBtn.BackgroundColor3 = cfg.craft and C.PURPLE or C.OFF
+		end
+		if modeBtn then
+			modeBtn.Text = cfg.mode == "rune" and "Mode: Rune" or "Always"
+			modeBtn.BackgroundColor3 = cfg.mode == "rune" and C.ORANGE or C.OFF
+		end
+
+		if rem > 0 then
+			subLbl.Text = rem == math.huge and "บัฟทำงานอยู่" or string.format("บัฟทำงานอยู่ • เหลือ %ds", rem)
+			subLbl.TextColor3 = Color3.fromRGB(130, 235, 180)
+		else
+			subLbl.Text = rt.blocked or rt.msg or STATE_TXT[rt.state or ""] or "พร้อมใช้งาน"
+			subLbl.TextColor3 = C.MUTED
+		end
+	end
+
+	useBtn.MouseButton1Click:Connect(function()
+		cfg.use = not cfg.use
+		if cfg.use then resetItemRuntime(it) end
+		refreshAllItemRows()
+	end)
+	if craftBtn then
+		craftBtn.MouseButton1Click:Connect(function()
+			cfg.craft = not cfg.craft
+			refreshAllItemRows()
+		end)
+	end
+	if modeBtn then
+		modeBtn.MouseButton1Click:Connect(function()
+			cfg.mode = cfg.mode == "rune" and "always" or "rune"
+			refreshAllItemRows()
+		end)
+	end
+	if durBox then
+		durBox.FocusLost:Connect(function()
+			local n = tonumber(durBox.Text)
+			if n and n > 0 then
+				cfg.fallbackSec = math.min(86400, math.floor(n))
+				durBox.Text = tostring(cfg.fallbackSec)
+			else
+				cfg.fallbackSec = 0
+				durBox.Text = ""
+			end
+		end)
+	end
+
+	table.insert(itemRowRefreshers, refresh)
+	refresh()
+	return row, string.lower(it.name)
+end
+
+
+-- ==========================================
+-- หน้า Dungeon
+-- ==========================================
+local prioBanner, tpBtn, joinBtn, prevBtn, selLbl, nextBtn, smartDunBtn, dmgCheckBtn, thornBtn, info1, info2
+do
+prioBanner = Instance.new("TextLabel")
+prioBanner.Size = UDim2.new(1, 0, 0, 28)
+prioBanner.BackgroundColor3 = C.CARD2
+prioBanner.Text = "Status: Idle (All OFF)"
+prioBanner.TextColor3 = Color3.fromRGB(255, 220, 125)
+prioBanner.Font = Enum.Font.GothamBold
+prioBanner.TextSize = 11
+prioBanner.BorderSizePixel = 0
+prioBanner.LayoutOrder = UI.nextOrder(P.Dungeon)
+prioBanner.Parent = P.Dungeon
+UI.styleCornerStroke(prioBanner, 8, C.STROKE)
+
+local dunCard = UI.makeCard(P.Dungeon, "DUNGEON")
+local dr1 = UI.makeRow(dunCard, 30)
+tpBtn, joinBtn = UI.rowBtns(dr1, { { "Auto Clear: OFF", C.OFF }, { "Auto Join: OFF", C.OFF } }, 11)
+local dr2 = UI.makeRow(dunCard, 30)
+prevBtn = UI.makeBtn(dr2, "<", UDim2.fromOffset(32, 30), nil, C.CARD2, 13)
+selLbl = Instance.new("TextLabel")
+selLbl.Size = UDim2.new(1, -(32 + 32 + 78 + 18), 1, 0)
+selLbl.BackgroundColor3 = C.CARD2
+selLbl.TextColor3 = Color3.fromRGB(255, 225, 130)
+selLbl.Font = Enum.Font.GothamBold
+selLbl.TextSize = 11
+selLbl.TextTruncate = Enum.TextTruncate.AtEnd
+selLbl.BorderSizePixel = 0
+selLbl.LayoutOrder = UI.nextOrder(dr2)
+selLbl.Parent = dr2
+UI.styleCornerStroke(selLbl, 7, C.STROKE)
+nextBtn = UI.makeBtn(dr2, ">", UDim2.fromOffset(32, 30), nil, C.CARD2, 13)
+smartDunBtn = UI.makeBtn(dr2, "Smart: OFF", UDim2.fromOffset(78, 30), nil, C.OFF, 10)
+dmgCheckBtn = UI.makeBtn(dunCard, "Auto Leave If Weak (DMG < 25% MaxHP): OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
+thornBtn = UI.makeBtn(dunCard, "All Done -> Auto Thorn Rune: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
+
+local statCard = UI.makeCard(P.Dungeon, "STATUS")
+info1 = UI.makeInfoLbl(statCard, "Dungeon: Waiting...", C.TEXT)
+info2 = UI.makeInfoLbl(statCard, "-", C.MUTED)
+end
+
+-- ==========================================
+-- หน้า Lab & Upgrade
+-- ==========================================
+local labBtn, craftBtn, dunUpgBtn, upgInfo, qModeBtn, qClearBtn, qScroll, labInfo, qFrame
+do
+local labCard = UI.makeCard(P.Lab, "CRIMSON LAB & UPGRADES")
+local lr = UI.makeRow(labCard, 30)
+labBtn, craftBtn, dunUpgBtn = UI.rowBtns(lr, { { "Lab: OFF", C.OFF }, { "Craft: OFF", C.OFF }, { "Dun Upg: OFF", C.OFF } }, 11)
+upgInfo = UI.makeInfoLbl(labCard, "Dun Upg: Idle", Color3.fromRGB(255, 185, 110))
+
+local queueCard = UI.makeCard(P.Lab, "LAB QUEUE (คลิกเลือกตามลำดับ 1, 2, 3...)")
+local qr = UI.makeRow(queueCard, 28)
+qModeBtn, qClearBtn = UI.rowBtns(qr, { { "After Queue: อัปสายที่เหลือต่อ", C.BLUE, 3 }, { "ล้างคิว", C.RED, 1 } }, 10)
+
+qScroll = Instance.new("ScrollingFrame")
+qScroll.Size = UDim2.new(1, 0, 0, 200)
+qScroll.BackgroundColor3 = C.BG
+qScroll.BorderSizePixel = 0
+qScroll.ScrollBarThickness = 4
+qScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+qScroll.CanvasSize = UDim2.new()
+qScroll.LayoutOrder = UI.nextOrder(queueCard)
+qScroll.Parent = queueCard
+UI.styleCornerStroke(qScroll, 8, C.STROKE)
+local qLayout = Instance.new("UIListLayout")
+qLayout.Padding = UDim.new(0, 4)
+qLayout.SortOrder = Enum.SortOrder.LayoutOrder
+qLayout.Parent = qScroll
+local qPad = Instance.new("UIPadding")
+qPad.PaddingTop, qPad.PaddingBottom = UDim.new(0, 5), UDim.new(0, 5)
+qPad.PaddingLeft, qPad.PaddingRight = UDim.new(0, 5), UDim.new(0, 5)
+qPad.Parent = qScroll
+
+labInfo = Instance.new("TextLabel") -- เก็บไว้เพื่อความเข้ากันได้ (ไม่แสดง)
+labInfo.Visible = false
+labInfo.Parent = P.Lab
+
+qFrame = P.Lab -- ลูป Lab ใช้ .Visible เช็กว่าหน้านี้เปิดอยู่ไหม
+end
+
+-- ==========================================
+-- หน้า Shop
+-- ==========================================
+local merchantBtns, modeBtn, shopInfo
+do
+local shopCard = UI.makeCard(P.Shop, "MERCHANTS (ตรวจเงิน/ของขวัญก่อนซื้อ)")
+local allMerchantNames = {}
+for _, id in ipairs(TRAVELING_MERCHANTS) do table.insert(allMerchantNames, id) end
+for _, id in ipairs(NORMAL_MERCHANTS) do table.insert(allMerchantNames, id) end
+
+local mHolder = Instance.new("Frame")
+mHolder.Size = UDim2.new(1, 0, 0, 0)
+mHolder.AutomaticSize = Enum.AutomaticSize.Y
+mHolder.BackgroundTransparency = 1
+mHolder.LayoutOrder = UI.nextOrder(shopCard)
+mHolder.Parent = shopCard
+local mGrid = Instance.new("UIGridLayout")
+mGrid.CellSize = UDim2.new(1 / 3, -6, 0, 28)
+mGrid.CellPadding = UDim2.fromOffset(6, 6)
+mGrid.SortOrder = Enum.SortOrder.LayoutOrder
+mGrid.Parent = mHolder
+
+merchantBtns = {}
+for _, mId in ipairs(allMerchantNames) do
+	local mBtn = UI.makeBtn(mHolder, mId .. ": OFF", UDim2.new(), nil, C.OFF, 10)
+	merchantBtns[mId] = mBtn
+	mBtn.MouseButton1Click:Connect(function()
+		local newState = not (getgenv().AutoBuyMerchants[mId] == true)
+		getgenv().AutoBuyMerchants[mId] = newState
+		mBtn.Text = mId .. (newState and ": ON" or ": OFF")
+		mBtn.BackgroundColor3 = newState and C.ON or C.OFF
+	end)
+end
+
+modeBtn = UI.makeBtn(shopCard, "Traveling Mode: Buy All In Stock", UDim2.new(1, 0, 0, 30), nil, C.BLUE, 11)
+shopInfo = UI.makeInfoLbl(shopCard, "Shop: Idle (Bought: 0)", Color3.fromRGB(255, 215, 130))
+end
+
+-- ==========================================
+-- หน้า Aura
+-- ==========================================
+local auraRollBtn, dSelectAllBtn, dClearBtn, auraInfo, dScroll, dFrame, refreshAuraDiceList
+do
+local auraCard = UI.makeCard(P.Aura, "AURA ROLL (เลือก Dice ที่จะใช้สุ่ม)")
+local ar = UI.makeRow(auraCard, 30)
+auraRollBtn, dSelectAllBtn, dClearBtn = UI.rowBtns(ar, { { "Aura Roll: OFF", C.OFF, 3 }, { "เลือกทั้งหมด", C.ON, 2 }, { "ล้างที่เลือก", C.RED, 2 } }, 11)
+auraInfo = UI.makeInfoLbl(auraCard, "Aura: OFF", Color3.fromRGB(195, 165, 255))
+
+dScroll = Instance.new("ScrollingFrame")
+dScroll.Size = UDim2.new(1, 0, 0, 230)
+dScroll.BackgroundColor3 = C.BG
+dScroll.BorderSizePixel = 0
+dScroll.ScrollBarThickness = 4
+dScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+dScroll.CanvasSize = UDim2.new()
+dScroll.LayoutOrder = UI.nextOrder(auraCard)
+dScroll.Parent = auraCard
+UI.styleCornerStroke(dScroll, 8, C.STROKE)
+local dLayout = Instance.new("UIListLayout")
+dLayout.Padding = UDim.new(0, 4)
+dLayout.SortOrder = Enum.SortOrder.LayoutOrder
+dLayout.Parent = dScroll
+local dPad = Instance.new("UIPadding")
+dPad.PaddingTop, dPad.PaddingBottom = UDim.new(0, 5), UDim.new(0, 5)
+dPad.PaddingLeft, dPad.PaddingRight = UDim.new(0, 5), UDim.new(0, 5)
+dPad.Parent = dScroll
+
+dFrame = P.Aura -- ลูป Aura ใช้ .Visible เช็กว่าหน้านี้เปิดอยู่ไหม
+
+-- แถวถูกสร้างครั้งเดียวแล้วอัปเดตค่าในที่เดิม (ไม่ลบ/สร้างใหม่ ทำให้คลิกไม่หลุด)
+local diceRows = {}
+function refreshAuraDiceList()
+	for i, dInfo in ipairs(diceList) do
+		local r = diceRows[dInfo.key]
+		if not r then
+			local rowFrame = Instance.new("Frame")
+			rowFrame.Size = UDim2.new(1, 0, 0, 32)
+			rowFrame.BackgroundColor3 = C.OFF
+			rowFrame.BorderSizePixel = 0
+			rowFrame.LayoutOrder = i
+			rowFrame.Parent = dScroll
+			UI.styleCornerStroke(rowFrame, 7, C.STROKE)
+			local ico = Instance.new("ImageLabel")
+			ico.Size = UDim2.fromOffset(24, 24)
+			ico.Position = UDim2.fromOffset(6, 4)
+			ico.BackgroundTransparency = 1
+			ico.ScaleType = Enum.ScaleType.Fit
+			pcall(function()
+				local data = Items:get(dInfo.item)
+				if data and type(data.image) == "string" then ico.Image = data.image end
+			end)
+			ico.Parent = rowFrame
+			local btn = Instance.new("TextButton")
+			btn.Size = UDim2.fromScale(1, 1)
+			btn.BackgroundTransparency = 1
+			btn.Text = ""
+			btn.TextColor3 = C.TEXT
+			btn.Font = Enum.Font.GothamBold
+			btn.TextSize = 11
+			btn.TextXAlignment = Enum.TextXAlignment.Left
+			btn.TextTruncate = Enum.TextTruncate.AtEnd
+			btn.AutoButtonColor = false
+			btn.Parent = rowFrame
+			local bp = Instance.new("UIPadding")
+			bp.PaddingLeft = UDim.new(0, 38)
+			bp.Parent = btn
+			btn.MouseButton1Click:Connect(function()
+				getgenv().SelectedAuraDices[dInfo.key] = not (getgenv().SelectedAuraDices[dInfo.key] == true)
+				refreshAuraDiceList()
+			end)
+			r = { frame = rowFrame, btn = btn }
+			diceRows[dInfo.key] = r
+		end
+		local selected = getgenv().SelectedAuraDices[dInfo.key] == true
+		r.frame.BackgroundColor3 = selected and C.ON or C.OFF
+		r.btn.Text = string.format("%s%s (x%s)", selected and "[ON] " or "[OFF] ", dInfo.name, Utils.short(getLabItemCount(dInfo.item)))
+	end
+end
+refreshAuraDiceList()
+end
+
+-- ==========================================
+-- หน้า Event (XMAS)
+-- ==========================================
+local dropBtn
+local xmasToggleBtn, snowBtn, santaBtn, noRuneBtn, minInput, roundInput, xmasStatusLbl, evUseInfo
+do
+local xmasCard = UI.makeCard(P.Event, "XMAS EVENT AUTOMATION")
+xmasToggleBtn = UI.makeBtn(xmasCard, "XMAS Auto: OFF", UDim2.new(1, 0, 0, 34), nil, C.OFF, 12)
+local runeRow = UI.makeRow(xmasCard, 30)
+snowBtn, santaBtn, noRuneBtn = UI.rowBtns(runeRow, { { "Snow Rune", C.OFF }, { "Santa Rune", C.RED }, { "No Rune", C.OFF } }, 11)
+
+dropBtn = UI.makeBtn(xmasCard, "Collect Floor Drops: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
+
+local minRow = UI.makeRow(xmasCard, 28)
+local minLbl = Instance.new("TextLabel")
+minLbl.Size = UDim2.new(0.6, -3, 1, 0)
+minLbl.BackgroundTransparency = 1
+minLbl.Text = "Min Presents (K/M/B/T):"
+minLbl.TextColor3 = C.TEXT
+minLbl.Font = Enum.Font.GothamBold
+minLbl.TextSize = 11
+minLbl.TextXAlignment = Enum.TextXAlignment.Left
+minLbl.LayoutOrder = UI.nextOrder(minRow)
+minLbl.Parent = minRow
+minInput = UI.makeInput(minRow, UDim2.new(0.4, -3, 1, 0), formatShortNum(getgenv().MinPresentsThreshold), "10M")
+
+local roundRow = UI.makeRow(xmasCard, 28)
+local roundLbl = Instance.new("TextLabel")
+roundLbl.Size = UDim2.new(0.6, -3, 1, 0)
+roundLbl.BackgroundTransparency = 1
+roundLbl.Text = "Collect Rounds:"
+roundLbl.TextColor3 = C.TEXT
+roundLbl.Font = Enum.Font.GothamBold
+roundLbl.TextSize = 11
+roundLbl.TextXAlignment = Enum.TextXAlignment.Left
+roundLbl.LayoutOrder = UI.nextOrder(roundRow)
+roundLbl.Parent = roundRow
+roundInput = UI.makeInput(roundRow, UDim2.new(0.4, -3, 1, 0), tostring(getgenv().CollectRoundsPerTrip), "3")
+
+xmasStatusLbl = Instance.new("TextLabel")
+xmasStatusLbl.Size = UDim2.new(1, 0, 0, 58)
+xmasStatusLbl.BackgroundColor3 = C.CARD2
+xmasStatusLbl.Text = "Status: Paused (กด XMAS Auto เพื่อเริ่ม)"
+xmasStatusLbl.TextColor3 = Color3.fromRGB(190, 235, 255)
+xmasStatusLbl.Font = Enum.Font.Gotham
+xmasStatusLbl.TextSize = 11
+xmasStatusLbl.TextWrapped = true
+xmasStatusLbl.BorderSizePixel = 0
+xmasStatusLbl.LayoutOrder = UI.nextOrder(xmasCard)
+xmasStatusLbl.Parent = xmasCard
+UI.styleCornerStroke(xmasStatusLbl, 8, C.STROKE)
+
+local evItemCard = UI.makeCard(P.Event, "AUTO USE ขณะสุ่ม Rune (ใช้ทีละชิ้น หมดผลค่อยใช้ใหม่)")
+local evHint = UI.makeInfoLbl(evItemCard, "ทำงานเมื่อ XMAS Auto เปิด + ใช้ Snow/Santa + ยืนสุ่ม Rune เท่านั้น", C.MUTED)
+local evCount = 0
+for _, it in ipairs(itemList) do
+	if it.event then
+		evCount += 1
+		buildItemRow(evItemCard, it, true)
+	end
+end
+if evCount == 0 then
+	evHint.Text = "ไม่พบ item Marshmallow / Peppermint ในเกม"
+end
+evUseInfo = UI.makeInfoLbl(evItemCard, "", Color3.fromRGB(255, 200, 120))
+end
+
+-- ==========================================
+-- หน้า Items & Potions (มีปุ่มกรองหมวดหมู่ + คลีนขึ้น)
+-- ==========================================
+local itemActionLbl
+do
+local itemTop = UI.makeCard(P.Items, "ITEMS & POTIONS (Auto Use + Craft ทีละขวดเมื่อหมด)")
+local itemSearch = UI.makeInput(itemTop, UDim2.new(1, 0, 0, 28), "", "ค้นหาชื่อไอเทม...")
+itemSearch.TextColor3 = C.TEXT
+
+local filterRow = UI.makeRow(itemTop, 26)
+local fAll, fFruit, fPot, fEvent = UI.rowBtns(filterRow, {
+	{ "All", C.BLUE }, { "Fruits", C.OFF }, { "Potion", C.OFF }, { "Event", C.OFF }
+}, 10)
+itemActionLbl = UI.makeInfoLbl(itemTop, "Items: พร้อมทำงาน (ยิง Remote useItem ตรง)", Color3.fromRGB(255, 200, 120))
+itemUiHooks.status = function(t) itemActionLbl.Text = t end
+
+local itemListHolder = Instance.new("Frame")
+itemListHolder.Size = UDim2.new(1, 0, 0, 0)
+itemListHolder.AutomaticSize = Enum.AutomaticSize.Y
+itemListHolder.BackgroundTransparency = 1
+itemListHolder.LayoutOrder = UI.nextOrder(P.Items)
+itemListHolder.Parent = P.Items
+local ihl = Instance.new("UIListLayout")
+ihl.Padding = UDim.new(0, 6)
+ihl.SortOrder = Enum.SortOrder.LayoutOrder
+ihl.Parent = itemListHolder
+
+local fullRows = {}
+for _, it in ipairs(itemList) do
+	local ok, rowFrame, lname = pcall(buildItemRow, itemListHolder, it, false)
+	if ok then table.insert(fullRows, { frame = rowFrame, lname = lname, it = it }) end
+end
+
+local curFilter = "all"
+local filterBtns = { all = fAll, fruit = fFruit, potion = fPot, event = fEvent }
+local function applyItemFilter()
+	local q = itemSearch.Text:lower()
+	for k, b in pairs(filterBtns) do
+		b.BackgroundColor3 = (k == curFilter) and C.BLUE or C.OFF
+	end
+	for _, r in ipairs(fullRows) do
+		local matchCat = (curFilter == "all")
+			or (curFilter == "fruit" and r.it.fruit)
+			or (curFilter == "potion" and r.it.potion)
+			or (curFilter == "event" and r.it.event)
+		local matchSearch = (q == "" or r.lname:find(q, 1, true) ~= nil)
+		r.frame.Visible = matchCat and matchSearch
+	end
+end
+
+fAll.MouseButton1Click:Connect(function() curFilter = "all"; applyItemFilter() end)
+fFruit.MouseButton1Click:Connect(function() curFilter = "fruit"; applyItemFilter() end)
+fPot.MouseButton1Click:Connect(function() curFilter = "potion"; applyItemFilter() end)
+fEvent.MouseButton1Click:Connect(function() curFilter = "event"; applyItemFilter() end)
+itemSearch:GetPropertyChangedSignal("Text"):Connect(applyItemFilter)
+end
+
+
+-- ==========================================
+-- หน้า Settings
+-- ==========================================
+local afkBtn
+do
+local setCard = UI.makeCard(P.Settings, "GENERAL")
+afkBtn = UI.makeBtn(setCard, "Anti-AFK & Block Rejoin: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
+UI.makeInfoLbl(setCard, "Config: im_.vox/" .. tostring(LocalPlayer.UserId) .. ".json (+ _items.json)", C.MUTED)
+local dumpBtn = UI.makeBtn(setCard, "Copy Debug Info (boosts / packets)", UDim2.new(1, 0, 0, 30), nil, C.CARD2, 11)
+UI.makeInfoLbl(setCard, "UI เดิมสำรองไว้ที่ RaritySuite_OldUI_backup.lua", C.MUTED)
+
+local function buildDebugDump()
+	local lines = {}
+	local function add(s) table.insert(lines, s) end
+	add("== boosts ==")
+	for k, v in pairs(snapshotBoosts()) do add(tostring(k) .. " = " .. tostring(v)) end
+	add("== packets ==")
+	for ns, nsTbl in pairs(Packets) do
+		if type(nsTbl) == "table" and type(nsTbl.packets) == "table" then
+			local names = {}
+			for n in pairs(nsTbl.packets) do table.insert(names, tostring(n)) end
+			table.sort(names)
+			add(tostring(ns) .. ": " .. table.concat(names, ", "))
+		end
+	end
+	add("== use packet ==")
+	add("clientRemotes.useItem (direct)")
+	add("== items ==")
+	for _, it in ipairs(itemList) do
+		local c = ItemCfg[it.id]
+		add(string.format("%s | use=%s craft=%s mode=%s boost=%s base=%s dur=%s", it.id, tostring(c.use), tostring(c.craft), tostring(c.mode), tostring(c.boostKey), tostring(c.baseline), tostring(c.fallbackSec)))
+	end
+	add("== potionData (item -> fields) ==")
+	pcall(function()
+		for _, it in ipairs(itemList) do
+			local d = Items:get(it.rawId)
+			local pd = d and d.potionData
+			if type(pd) == "table" then
+				local parts = {}
+				for k, v in pairs(pd) do table.insert(parts, tostring(k) .. "=" .. (type(v) == "table" and "{table}" or tostring(v))) end
+				table.sort(parts)
+				add(it.id .. " | " .. table.concat(parts, ", "))
+			end
+		end
+	end)
+	return table.concat(lines, "\n")
+end
+
+dumpBtn.MouseButton1Click:Connect(function()
+	local ok, txt = pcall(buildDebugDump)
+	if not ok then txt = "dump error: " .. tostring(txt) end
+	print(txt)
+	local copied = false
+	if setclipboard then copied = pcall(setclipboard, txt) end
+	dumpBtn.Text = copied and "Copied!" or "Printed to console"
+	task.delay(1.5, function() dumpBtn.Text = "Copy Debug Info (boosts / packets)" end)
+end)
+end
+
+-- ==========================================
+-- Handlers (เหมือนเดิม)
+-- ==========================================
+local function updateSelectedLabel()
+	local cur = getSelectedDungeon()
+	selLbl.Text = cur and string.format("[%s] %s", tostring(cur.id), cur.name) or "ไม่พบข้อมูลดันเจี้ยน"
+end
+updateSelectedLabel()
+
+prevBtn.MouseButton1Click:Connect(function()
+	if #dungeonList > 0 then
+		getgenv().SmartDungeonDifficulty = false
+		smartDunBtn.Text = "Smart: OFF"
+		smartDunBtn.BackgroundColor3 = C.OFF
+		selectedIdx = selectedIdx - 1
+		if selectedIdx < 1 then selectedIdx = #dungeonList end
+		updateSelectedLabel()
+	end
+end)
+
+nextBtn.MouseButton1Click:Connect(function()
+	if #dungeonList > 0 then
+		getgenv().SmartDungeonDifficulty = false
+		smartDunBtn.Text = "Smart: OFF"
+		smartDunBtn.BackgroundColor3 = C.OFF
+		selectedIdx = selectedIdx + 1
+		if selectedIdx > #dungeonList then selectedIdx = 1 end
+		updateSelectedLabel()
+	end
+end)
+
+smartDunBtn.MouseButton1Click:Connect(function()
+	getgenv().SmartDungeonDifficulty = not getgenv().SmartDungeonDifficulty
+	smartDunBtn.Text = getgenv().SmartDungeonDifficulty and "Smart: ON" or "Smart: OFF"
+	smartDunBtn.BackgroundColor3 = getgenv().SmartDungeonDifficulty and C.ORANGE or C.OFF
+end)
+
+minInput.FocusLost:Connect(function()
+	local val = parseShortNumber(minInput.Text)
+	if val and val >= 0 then
+		getgenv().MinPresentsThreshold = val
+		minInput.Text = formatShortNum(val)
+	else
+		minInput.Text = formatShortNum(getgenv().MinPresentsThreshold)
+	end
+end)
+
+roundInput.FocusLost:Connect(function()
+	local val = math.floor(tonumber(roundInput.Text) or 0)
+	if val >= 1 then
+		getgenv().CollectRoundsPerTrip = val
+		roundInput.Text = tostring(val)
+	else
+		roundInput.Text = tostring(getgenv().CollectRoundsPerTrip)
+	end
+end)
+
+local function updateXmasButtons()
+	local rune = getgenv().XmasSelectedRune
+	local isSnow, isSanta = rune == "Snow", rune == "Santa"
+	snowBtn.BackgroundColor3 = isSnow and Color3.fromRGB(55, 145, 220) or C.OFF
+	santaBtn.BackgroundColor3 = isSanta and C.RED or C.OFF
+	noRuneBtn.BackgroundColor3 = (not isSnow and not isSanta) and C.ORANGE or C.OFF
+	local runeLabel = (isSnow or isSanta) and rune or "No Rune"
+	xmasToggleBtn.Text = getgenv().AutoXmasLoop and ("XMAS Auto (" .. runeLabel .. "): ON") or "XMAS Auto: OFF"
+	xmasToggleBtn.BackgroundColor3 = getgenv().AutoXmasLoop and C.ON or C.OFF
+end
+updateXmasButtons()
+
+snowBtn.MouseButton1Click:Connect(function()
+	getgenv().XmasSelectedRune = "Snow"
+	atRune = false
+	updateXmasButtons()
+end)
+
+santaBtn.MouseButton1Click:Connect(function()
+	getgenv().XmasSelectedRune = "Santa"
+	atRune = false
+	updateXmasButtons()
+end)
+
+noRuneBtn.MouseButton1Click:Connect(function()
+	getgenv().XmasSelectedRune = "None"
+	atRune = false
+	isCollectingTrip = false
+	roundsDone = 0
+	updateXmasButtons()
+end)
+
+dropBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoCollectDrops = not getgenv().AutoCollectDrops
+	dropBtn.Text = getgenv().AutoCollectDrops and "Collect Floor Drops: ON" or "Collect Floor Drops: OFF"
+	dropBtn.BackgroundColor3 = getgenv().AutoCollectDrops and C.ON or C.OFF
+end)
+
+xmasToggleBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoXmasLoop = not getgenv().AutoXmasLoop
+	atRune = false
+	updateXmasButtons()
+end)
+
+-- ---------- Lab queue ----------
+local function getQueueRank(resId)
+	local targetKey = tostring(resId)
+	for idx, id in ipairs(getgenv().LabPriorityQueue) do
+		if tostring(id) == targetKey then return idx end
+	end
+	return nil
+end
+
+local function toggleQueueItem(resId)
+	local targetKey = tostring(resId)
+	local existingIdx = getQueueRank(targetKey)
+	if existingIdx then
+		table.remove(getgenv().LabPriorityQueue, existingIdx)
+	else
+		table.insert(getgenv().LabPriorityQueue, targetKey)
+	end
+end
+
+local qRows = {}
+local function refreshLabQueueList()
+	local itemsToShow = {}
+	for id, data in pairs(CrimsonLab:getAll()) do
+		local curLvl = client.crimsonLab.researches[id] and math.floor(client.crimsonLab.researches[id]()) or 0
+		local maxLvl = data.levels and #data.levels or 0
+		if curLvl < maxLvl then
+			table.insert(itemsToShow, {
+				id = tostring(id),
+				name = tostring(data.name or id),
+				curLvl = curLvl,
+				maxLvl = maxLvl,
+				unlocked = isResearchUnlocked(id, data),
+				rank = getQueueRank(id) or 999,
+			})
+		end
+	end
+	table.sort(itemsToShow, function(a, b)
+		if a.rank ~= b.rank then return a.rank < b.rank end
+		if a.unlocked ~= b.unlocked then return a.unlocked end
+		return a.name < b.name
+	end)
+	local seen = {}
+	for i, item in ipairs(itemsToShow) do
+		local btn = qRows[item.id]
+		if not btn then
+			btn = UI.makeBtn(qScroll, "", UDim2.new(1, 0, 0, 26), nil, C.OFF, 10)
+			btn.TextXAlignment = Enum.TextXAlignment.Left
+			local rid = item.id
+			btn.MouseButton1Click:Connect(function()
+				toggleQueueItem(rid)
+				refreshLabQueueList()
+			end)
+			qRows[item.id] = btn
+		end
+		seen[item.id] = true
+		btn.Visible = true
+		btn.LayoutOrder = i
+		btn.BackgroundColor3 = item.rank < 999 and Color3.fromRGB(165, 45, 85) or (item.unlocked and C.OFF or Color3.fromRGB(28, 30, 40))
+		btn.TextColor3 = (item.rank >= 999 and not item.unlocked) and C.MUTED or C.TEXT
+		btn.Text = string.format("%s%s (%d/%d)%s", item.rank < 999 and string.format(" [#%d] ", item.rank) or " [ - ] ", item.name, item.curLvl, item.maxLvl, item.unlocked and "" or " (Locked)")
+	end
+	for id, btn in pairs(qRows) do
+		if not seen[id] then btn.Visible = false end
+	end
+end
+refreshLabQueueList()
+
+dSelectAllBtn.MouseButton1Click:Connect(function()
+	for _, dInfo in ipairs(diceList) do getgenv().SelectedAuraDices[dInfo.key] = true end
+	refreshAuraDiceList()
+end)
+
+dClearBtn.MouseButton1Click:Connect(function()
+	getgenv().SelectedAuraDices = {}
+	refreshAuraDiceList()
+end)
+
+auraRollBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoRollAura = not getgenv().AutoRollAura
+	auraRollBtn.Text = getgenv().AutoRollAura and "Aura Roll: ON" or "Aura Roll: OFF"
+	auraRollBtn.BackgroundColor3 = getgenv().AutoRollAura and C.PURPLE or C.OFF
+end)
+
+qModeBtn.MouseButton1Click:Connect(function()
+	getgenv().LabOnlySelectedQueue = not getgenv().LabOnlySelectedQueue
+	qModeBtn.Text = getgenv().LabOnlySelectedQueue and "After Queue: หยุด & ไป Prio 2" or "After Queue: อัปสายที่เหลือต่อ"
+	qModeBtn.BackgroundColor3 = getgenv().LabOnlySelectedQueue and C.ORANGE or C.BLUE
+end)
+
+qClearBtn.MouseButton1Click:Connect(function()
+	getgenv().LabPriorityQueue = {}
+	refreshLabQueueList()
+end)
+
+tpBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoDungeonAll = not getgenv().AutoDungeonAll
+	tpBtn.Text = getgenv().AutoDungeonAll and "Auto Clear: ON" or "Auto Clear: OFF"
+	tpBtn.BackgroundColor3 = getgenv().AutoDungeonAll and C.ON or C.OFF
+end)
+
+joinBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoJoinDungeon = not getgenv().AutoJoinDungeon
+	joinBtn.Text = getgenv().AutoJoinDungeon and "Auto Join: ON" or "Auto Join: OFF"
+	joinBtn.BackgroundColor3 = getgenv().AutoJoinDungeon and C.BLUE or C.OFF
+end)
+
+dmgCheckBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoLeaveIfWeak = not getgenv().AutoLeaveIfWeak
+	dmgCheckBtn.Text = getgenv().AutoLeaveIfWeak and "Auto Leave If Weak (DMG < 25% MaxHP): ON" or "Auto Leave If Weak (DMG < 25% MaxHP): OFF"
+	dmgCheckBtn.BackgroundColor3 = getgenv().AutoLeaveIfWeak and C.ORANGE or C.OFF
+end)
+
+modeBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoBuyOnlyUnowned = not getgenv().AutoBuyOnlyUnowned
+	modeBtn.Text = getgenv().AutoBuyOnlyUnowned and "Traveling Mode: Only Unowned" or "Traveling Mode: Buy All In Stock"
+	modeBtn.BackgroundColor3 = getgenv().AutoBuyOnlyUnowned and C.ORANGE or C.BLUE
+end)
+
+labBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoCrimsonLab = not getgenv().AutoCrimsonLab
+	labBtn.Text = getgenv().AutoCrimsonLab and "Lab: ON" or "Lab: OFF"
+	labBtn.BackgroundColor3 = getgenv().AutoCrimsonLab and Color3.fromRGB(175, 45, 75) or C.OFF
+end)
+
+craftBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoCraftLabPotions = not getgenv().AutoCraftLabPotions
+	craftBtn.Text = getgenv().AutoCraftLabPotions and "Craft: ON" or "Craft: OFF"
+	craftBtn.BackgroundColor3 = getgenv().AutoCraftLabPotions and C.PURPLE or C.OFF
+end)
+
+dunUpgBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoDungeonUpgrades = not getgenv().AutoDungeonUpgrades
+	dunUpgBtn.Text = getgenv().AutoDungeonUpgrades and "Dun Upg: ON" or "Dun Upg: OFF"
+	dunUpgBtn.BackgroundColor3 = getgenv().AutoDungeonUpgrades and C.ORANGE or C.OFF
+end)
+
+thornBtn.MouseButton1Click:Connect(function()
+	getgenv().AutoThornRuneWhenDone = not getgenv().AutoThornRuneWhenDone
+	thornBtn.Text = getgenv().AutoThornRuneWhenDone and "All Done -> Auto Thorn Rune: ON" or "All Done -> Auto Thorn Rune: OFF"
+	thornBtn.BackgroundColor3 = getgenv().AutoThornRuneWhenDone and C.ON or C.OFF
+end)
+
+afkBtn.MouseButton1Click:Connect(function()
+	getgenv().AntiAFKEnabled = not getgenv().AntiAFKEnabled
+	applyRejoinServiceLock(getgenv().AntiAFKEnabled)
+	afkBtn.Text = getgenv().AntiAFKEnabled and "Anti-AFK & Block Rejoin: ON" or "Anti-AFK & Block Rejoin: OFF"
+	afkBtn.BackgroundColor3 = getgenv().AntiAFKEnabled and C.ON or C.OFF
+end)
+
+-- ---------- ปุ่มวงกลมเปิด/ปิด UI (ลากได้) ----------
+local toggleIcon = Instance.new("ImageButton")
+toggleIcon.Name = "ToggleUIIcon"
+toggleIcon.AnchorPoint = Vector2.new(0.5, 0)
+toggleIcon.Size = UDim2.fromOffset(50, 50)
+toggleIcon.Position = UDim2.new(0.5, 0, 0, 8)
+toggleIcon.BackgroundColor3 = C.CARD
+toggleIcon.Image = "rbxassetid://110552700896064"
+toggleIcon.ScaleType = Enum.ScaleType.Crop
+toggleIcon.AutoButtonColor = false
+toggleIcon.Active = true
+toggleIcon.ZIndex = 20
+toggleIcon.Parent = sg
+Instance.new("UICorner", toggleIcon).CornerRadius = UDim.new(1, 0)
+
+local iconStroke = Instance.new("UIStroke")
+iconStroke.Color = C.ACCENT
+iconStroke.Thickness = 2
+iconStroke.Parent = toggleIcon
+
+local function toggleMainUI()
+	frame.Visible = not frame.Visible
+	iconStroke.Color = frame.Visible and C.ACCENT or C.OFF
+end
+
+do
+	local DRAG_THRESHOLD, dragging, moved, activeInput, dragStart, startPos = 10, false, false, nil, nil, nil
+	toggleIcon.InputBegan:Connect(function(input)
+		if dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved, activeInput = true, false, input
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = toggleIcon.Position
+		end
+	end)
+	UI.track(UserInputService.InputChanged:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or (input.UserInputType == Enum.UserInputType.Touch and input == activeInput) then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			if delta.Magnitude > DRAG_THRESHOLD then moved = true end
+			if moved then
+				toggleIcon.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+			end
+		end
+	end))
+	UI.track(UserInputService.InputEnded:Connect(function(input)
+		if not dragging then return end
+		if input == activeInput or (activeInput and activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1) then
+			dragging, activeInput = false, nil
+			if not moved then toggleMainUI() end
+		end
+	end))
+end
+
+UI.showPage("Dungeon")
+refreshAllItemRows()
+
+
+-- ==========================================
+-- ITEMS: ลูปทำงาน (Auto Use + Craft ทีละขวดเมื่อหมด)
+-- ==========================================
+task.spawn(function()
+	while sg.Parent do
+		local anyUse = false
+		for _, it in ipairs(itemList) do
+			if ItemCfg[it.id].use then anyUse = true; break end
+		end
+		if not anyUse then
+			itemActionLbl.Text = "Items: ไม่มีรายการที่เปิดใช้"
+			task.wait(1)
+			continue
+		end
+
+		local acted = false
+		for _, it in ipairs(itemList) do
+			if processItemUse(it) then
+				acted = true
+				break
+			end
+		end
+		if not acted then
+			itemActionLbl.Text = "Items: เฝ้ารอบัฟหมด / รอสุ่ม Rune"
+		end
+		task.wait(acted and 0.5 or 0.8)
+	end
+end)
+
+task.spawn(function()
+	while sg.Parent do
+		if frame.Visible and (P.Items.Visible or P.Event.Visible) then
+			if evUseInfo then evUseInfo.Text = "" end
+			refreshAllItemRows()
+		end
+		task.wait(1)
+	end
+end)
+
+-- ตรวจจับ "กดใช้เอง": จำนวน item ลดลงโดยสคริปต์ไม่ได้ส่งใช้/คราฟ -> จำเวลาใช้ + เรียนรู้ boost
+task.spawn(function()
+	local lastCounts, hist = {}, {}
+	while sg.Parent do
+		local snap = snapshotBoosts()
+		table.insert(hist, snap)
+		if #hist > 4 then table.remove(hist, 1) end
+		for _, it in ipairs(itemList) do
+			local c = getLabItemCount(it.id)
+			local prev = lastCounts[it.id]
+			lastCounts[it.id] = c
+			if prev and c < prev then
+				local rt = itemRuntime[it.id]
+				local now = os.clock()
+				if now - (rt.selfUse or -99) > 4 and now - lastAnyCraft > 3 then
+					task.spawn(handleManualUse, it, hist[1]) -- snapshot เก่าสุด = ก่อนกดใช้
+				end
+			end
+		end
+		task.wait(0.5)
+	end
+end)
+
+task.spawn(function()
+	saveItemState(true)
+	while sg.Parent do
+		task.wait(2)
+		if not sg.Parent then break end
+		saveItemState(false)
+	end
+end)
+
+
+
+
+do
+-- ==========================================
+-- AUTO SAVE / LOAD CONFIG  (folder: im_.vox | file: <UserId>.json)
+-- ==========================================
+local CONFIG_FOLDER = "im_.vox"
+local CONFIG_PATH = CONFIG_FOLDER .. "/" .. tostring(LocalPlayer.UserId) .. ".json"
+local CONFIG_VERSION = 1
+local CONFIG_SAVE_INTERVAL = 2
+
+local cfgSupported = type(writefile) == "function" and type(readfile) == "function"
+	and type(isfile) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
+
+local cfgLbl = Instance.new("TextLabel")
+cfgLbl.Size = UDim2.new(0, 110, 1, 0)
+cfgLbl.Position = UDim2.new(1, -118, 0, 0)
+cfgLbl.BackgroundTransparency = 1
+cfgLbl.Text = ""
+cfgLbl.TextColor3 = C.MUTED
+cfgLbl.Font = Enum.Font.Gotham
+cfgLbl.TextSize = 9
+cfgLbl.TextXAlignment = Enum.TextXAlignment.Right
+cfgLbl.Parent = header
+
+local BOOL_KEYS = {
+	"AutoDungeonAll", "AutoJoinDungeon", "SmartDungeonDifficulty", "AutoLeaveIfWeak",
+	"AutoBuyOnlyUnowned", "AutoCrimsonLab", "AutoCraftLabPotions", "AutoDungeonUpgrades",
+	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop", "AutoCollectDrops",
+}
+
+-- ซิงก์ข้อความ/สีของปุ่มและช่องกรอกทั้งหมดให้ตรงกับค่าใน getgenv()
+local function refreshAllButtons()
+	local env = getgenv()
+	local function setBtn(btn, label, on, onColor)
+		btn.Text = label .. (on and ": ON" or ": OFF")
+		btn.BackgroundColor3 = on and onColor or C.OFF
+	end
+	setBtn(tpBtn, "Auto Clear", env.AutoDungeonAll, C.ON)
+	setBtn(joinBtn, "Auto Join", env.AutoJoinDungeon, C.BLUE)
+	setBtn(smartDunBtn, "Smart", env.SmartDungeonDifficulty, C.ORANGE)
+	setBtn(dmgCheckBtn, "Auto Leave If Weak (DMG < 25% MaxHP)", env.AutoLeaveIfWeak, C.ORANGE)
+	setBtn(labBtn, "Lab", env.AutoCrimsonLab, Color3.fromRGB(175, 45, 75))
+	setBtn(craftBtn, "Craft", env.AutoCraftLabPotions, C.PURPLE)
+	setBtn(dunUpgBtn, "Dun Upg", env.AutoDungeonUpgrades, C.ORANGE)
+	setBtn(thornBtn, "All Done -> Auto Thorn Rune", env.AutoThornRuneWhenDone, C.ON)
+	setBtn(afkBtn, "Anti-AFK & Block Rejoin", env.AntiAFKEnabled, C.ON)
+	setBtn(auraRollBtn, "Aura Roll", env.AutoRollAura, C.PURPLE)
+	setBtn(dropBtn, "Collect Floor Drops", env.AutoCollectDrops, C.ON)
+	modeBtn.Text = env.AutoBuyOnlyUnowned and "Traveling Mode: Only Unowned" or "Traveling Mode: Buy All In Stock"
+	modeBtn.BackgroundColor3 = env.AutoBuyOnlyUnowned and C.ORANGE or C.BLUE
+	qModeBtn.Text = env.LabOnlySelectedQueue and "After Queue: หยุด & ไป Prio 2" or "After Queue: อัปสายที่เหลือต่อ"
+	qModeBtn.BackgroundColor3 = env.LabOnlySelectedQueue and C.ORANGE or C.BLUE
+	for name, btn in pairs(merchantBtns) do
+		setBtn(btn, name, env.AutoBuyMerchants[name] == true, C.ON)
+	end
+	minInput.Text = formatShortNum(env.MinPresentsThreshold)
+	roundInput.Text = tostring(env.CollectRoundsPerTrip)
+	updateSelectedLabel()
+	updateXmasButtons()
+	refreshLabQueueList()
+	refreshAuraDiceList()
+	refreshAllItemRows()
+end
+
+local function collectConfig()
+	local env = getgenv()
+	local cfg = { version = CONFIG_VERSION }
+	for _, k in ipairs(BOOL_KEYS) do
+		cfg[k] = env[k] == true
+	end
+
+	local merchantsOn = {}
+	for name, on in pairs(env.AutoBuyMerchants) do
+		if on == true then table.insert(merchantsOn, tostring(name)) end
+	end
+	table.sort(merchantsOn)
+	cfg.AutoBuyMerchants = merchantsOn
+
+	local queue = {}
+	for _, id in ipairs(env.LabPriorityQueue) do
+		table.insert(queue, tostring(id))
+	end
+	cfg.LabPriorityQueue = queue
+
+	local dicesOn = {}
+	for key, on in pairs(env.SelectedAuraDices) do
+		if on == true then table.insert(dicesOn, tostring(key)) end
+	end
+	table.sort(dicesOn)
+	cfg.SelectedAuraDices = dicesOn
+
+	cfg.XmasSelectedRune = (env.XmasSelectedRune == "Santa" or env.XmasSelectedRune == "Snow") and env.XmasSelectedRune or "None"
+	cfg.MinPresentsThreshold = tonumber(env.MinPresentsThreshold) or 0
+	cfg.CollectRoundsPerTrip = tonumber(env.CollectRoundsPerTrip) or 3
+
+	local dun = getSelectedDungeon()
+	cfg.SelectedDungeonId = dun and tostring(dun.id) or ""
+
+	local p = toggleIcon.Position
+	cfg.IconPosition = { p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset }
+	return cfg
+end
+
+local function applyIconPosition(arr)
+	if type(arr) ~= "table" or #arr ~= 4 then return end
+	for i = 1, 4 do
+		if type(arr[i]) ~= "number" then return end
+	end
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	local absX = arr[1] * vp.X + arr[2]
+	local absY = arr[3] * vp.Y + arr[4]
+	local cx = math.clamp(absX, 25, math.max(25, vp.X - 25))
+	local cy = math.clamp(absY, 0, math.max(0, vp.Y - 50))
+	if cx == absX and cy == absY then
+		toggleIcon.Position = UDim2.new(arr[1], arr[2], arr[3], arr[4])
+	else
+		toggleIcon.Position = UDim2.fromOffset(cx, cy) -- ตำแหน่งที่บันทึกไว้หลุดจอ (เปลี่ยนขนาดจอ) -> ดึงกลับ
+	end
+end
+
+local function applyConfig(cfg)
+	local env = getgenv()
+
+	for _, k in ipairs(BOOL_KEYS) do
+		if type(cfg[k]) == "boolean" then env[k] = cfg[k] end
+	end
+
+	if type(cfg.AutoBuyMerchants) == "table" then
+		for _, name in ipairs(cfg.AutoBuyMerchants) do
+			local key = tostring(name)
+			if env.AutoBuyMerchants[key] ~= nil then env.AutoBuyMerchants[key] = true end
+		end
+	end
+
+	if type(cfg.LabPriorityQueue) == "table" then
+		local queue = {}
+		for _, id in ipairs(cfg.LabPriorityQueue) do
+			table.insert(queue, tostring(id))
+		end
+		env.LabPriorityQueue = queue
+	end
+
+	if type(cfg.SelectedAuraDices) == "table" then
+		local valid = {}
+		for _, d in ipairs(diceList) do valid[d.key] = true end
+		local sel = {}
+		for _, key in ipairs(cfg.SelectedAuraDices) do
+			if valid[tostring(key)] then sel[tostring(key)] = true end
+		end
+		env.SelectedAuraDices = sel
+	end
+
+	if cfg.XmasSelectedRune == "Santa" or cfg.XmasSelectedRune == "Snow" or cfg.XmasSelectedRune == "None" then
+		env.XmasSelectedRune = cfg.XmasSelectedRune
+	end
+	if type(cfg.MinPresentsThreshold) == "number" and cfg.MinPresentsThreshold >= 0 then
+		env.MinPresentsThreshold = cfg.MinPresentsThreshold
+	end
+	if type(cfg.CollectRoundsPerTrip) == "number" and cfg.CollectRoundsPerTrip >= 1 then
+		env.CollectRoundsPerTrip = math.floor(cfg.CollectRoundsPerTrip)
+	end
+
+	if type(cfg.SelectedDungeonId) == "string" and cfg.SelectedDungeonId ~= "" then
+		for idx, d in ipairs(dungeonList) do
+			if tostring(d.id) == cfg.SelectedDungeonId then
+				selectedIdx = idx
+				break
+			end
+		end
+	end
+
+	applyIconPosition(cfg.IconPosition)
+	atRune = false
+end
+
+local lastSavedJson = nil
+
+local function saveConfig(force)
+	if not cfgSupported then return end
+	local okEnc, encoded = pcall(function()
+		return HttpService:JSONEncode(collectConfig())
+	end)
+	if not okEnc then return end
+	if not force and encoded == lastSavedJson then return end
+	local okWrite = pcall(function()
+		if not isfolder(CONFIG_FOLDER) then makefolder(CONFIG_FOLDER) end
+		writefile(CONFIG_PATH, encoded)
+	end)
+	if okWrite then
+		lastSavedJson = encoded
+		cfgLbl.Text = "Saved " .. os.date("%H:%M:%S")
+	else
+		cfgLbl.Text = "Save failed"
+	end
+end
+
+local function loadConfig()
+	if not cfgSupported then
+		cfgLbl.Text = "No writefile"
+		return
+	end
+	local okFile, exists = pcall(isfile, CONFIG_PATH)
+	if not (okFile and exists) then
+		cfgLbl.Text = "New config"
+		return
+	end
+	local okRead, raw = pcall(readfile, CONFIG_PATH)
+	if not okRead or type(raw) ~= "string" then
+		cfgLbl.Text = "Read failed"
+		return
+	end
+	local okDec, cfg = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not okDec or type(cfg) ~= "table" then
+		-- ไฟล์เสีย: สำรองไว้ก่อนแล้วเริ่มใหม่ ไม่ทับทิ้งเงียบๆ
+		pcall(writefile, CONFIG_PATH .. ".bak", raw)
+		cfgLbl.Text = "Corrupt (.bak)"
+		return
+	end
+	local okApply = pcall(applyConfig, cfg)
+	pcall(refreshAllButtons)
+	if getgenv().AntiAFKEnabled then applyRejoinServiceLock(true) end
+	cfgLbl.Text = okApply and "Config loaded" or "Loaded (partial)"
+end
+
+loadConfig()
+saveConfig(true) -- สร้างโฟลเดอร์/ไฟล์ทันทีตั้งแต่รันครั้งแรก
+
+task.spawn(function()
+	while sg.Parent do
+		task.wait(CONFIG_SAVE_INTERVAL)
+		if not sg.Parent then break end -- สคริปต์เก่าที่ถูกรันทับ ไม่เขียนไฟล์ซ้ำ
+		saveConfig(false)
+	end
+end)
+end
+
+do
+-- cache สถานะที่คำนวณแพง (วนอ่านงานวิจัย/อัปเกรดทั้งหมด) ไม่ให้เรียกทุก 0.25 วินาที
+local STATE_CACHE_TTL = 1.5
+local doneStateCache = { t = -math.huge, lab = false, upg = false, top = "Lab" }
+
+local function getDoneStates()
+	if os.clock() - doneStateCache.t >= STATE_CACHE_TTL then
+		doneStateCache.t = os.clock()
+		doneStateCache.lab = isCrimsonLabAllDone()
+		doneStateCache.upg = isDungeonUpgradesAllDone()
+		local targets = getOrderedLabTargets()
+		doneStateCache.top = targets[1] and tostring(targets[1].data.name or targets[1].id) or "Lab"
+	end
+	return doneStateCache.lab, doneStateCache.upg, doneStateCache.top
+end
+
+task.spawn(function()
+	local lastTarget, lastJoinTry, lastLeaveTry, enteredDungeonTime, prevDId, wiggleStep = nil, 0, 0, 0, "", 1
+	local smartCache = { t = -math.huge, idx = nil, reason = nil }
+	while sg.Parent do
+		local hrp = getHRP()
+		local dId = tostring(client.dungeons.current())
+		local room = tostring(client.dungeons.room())
+		if dId ~= prevDId then
+			prevDId = dId
+			if dId ~= "" then
+				enteredDungeonTime = os.clock()
+				lastDmgScan = -math.huge -- เข้าดันใหม่ ให้สแกนหา label Damage ได้ทันที
+			end
+		end
+
+		-- ปิดทุกฟีเจอร์ของดันเจี้ยน -> ไม่ต้องคำนวณ/สแกนอะไรเลย
+		if not (getgenv().AutoThornRuneWhenDone or getgenv().AutoJoinDungeon or getgenv().AutoDungeonAll or getgenv().AutoLeaveIfWeak) then
+			prioBanner.Text = "Status: Idle (Dungeon OFF)"
+			info1.Text = string.format("Dungeon: %s | Room: %s", dId == "" and "None" or dId, room)
+			task.wait(0.5)
+			continue
+		end
+
+		local labDone, dunUpgDone, labTopName = false, false, "Lab"
+		if getgenv().AutoThornRuneWhenDone or getgenv().AutoJoinDungeon or getgenv().AutoDungeonAll then
+			labDone, dunUpgDone, labTopName = getDoneStates()
+		end
+
+		if getgenv().AutoThornRuneWhenDone and labDone and dunUpgDone then
+			prioBanner.Text = "Priority 3: All Maxed -> Auto Thorn Rune"
+			info1.Text = "Mode: All Done -> Auto Thorn Rune"
+			if dId ~= "" then
+				if os.clock() - lastLeaveTry >= 3 then
+					lastLeaveTry = os.clock()
+					info2.Text = "Leaving dungeon -> Thorn Rune..."
+					pcall(function()
+						if Packets.dungeons and Packets.dungeons.packets and Packets.dungeons.packets.requestLeave then
+							Packets.dungeons.packets.requestLeave.send()
+						end
+					end)
+				end
+				task.wait(0.5)
+				continue
+			end
+			local thornModel = workspace:FindFirstChild("Buttons") and workspace.Buttons:FindFirstChild("Thorn")
+			local buyPart = thornModel and (thornModel:FindFirstChild("Buy") or thornModel.PrimaryPart or thornModel:FindFirstChildWhichIsA("BasePart", true))
+			if hrp and buyPart then
+				wiggleStep = -wiggleStep
+				pcall(function()
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.CFrame = buyPart.CFrame * CFrame.new(wiggleStep * 0.25, 3, 0)
+					if firetouchinterest then
+						firetouchinterest(hrp, buyPart, 0)
+						task.wait(0.05)
+						firetouchinterest(hrp, buyPart, 1)
+					end
+				end)
+				info2.Text = "Rolling Rune: Buttons.Thorn.Buy"
+			else
+				info2.Text = "Not found: Buttons.Thorn.Buy"
+			end
+			task.wait(0.35)
+			continue
+		end
+
+		local smartReason = nil
+		if getgenv().AutoJoinDungeon or getgenv().AutoDungeonAll then
+			if not labDone then
+				prioBanner.Text = "Priority 1: Focus Lab -> " .. labTopName
+				if getgenv().SmartDungeonDifficulty then
+					if os.clock() - smartCache.t >= STATE_CACHE_TTL then
+						smartCache.t = os.clock()
+						smartCache.idx, smartCache.reason = findBestDungeonForLab()
+					end
+					local bestIdx, matchedItem = smartCache.idx, smartCache.reason
+					if bestIdx and bestIdx ~= selectedIdx then
+						selectedIdx = bestIdx
+						updateSelectedLabel()
+					end
+					smartReason = matchedItem
+				end
+			else
+				prioBanner.Text = "Priority 2: Farm Coins in Easy"
+				if getgenv().SmartDungeonDifficulty and #dungeonList > 0 then
+					if selectedIdx ~= 1 then
+						selectedIdx = 1
+						updateSelectedLabel()
+					end
+					smartReason = "Farm Coins"
+				end
+			end
+		else
+			prioBanner.Text = "Status: Idle (Dungeon OFF)"
+		end
+
+		local myDmg, myDmgStr = lastKnownDmg, lastKnownDmgStr
+		if dId ~= "" then
+			myDmg, myDmgStr = getPlayerDamage() -- อยู่นอกดัน ไม่ต้องสแกนหา Damage
+		end
+		info1.Text = string.format("Dungeon: %s | Room: %s | DMG: %s", dId == "" and "None" or dId, room, myDmgStr)
+
+		if dId == "" then
+			lastTarget = nil
+			if getgenv().AutoJoinDungeon then
+				local targetDun = getSelectedDungeon()
+				if targetDun and (os.clock() - lastJoinTry >= JOIN_COOLDOWN) then
+					lastJoinTry = os.clock()
+					info2.Text = "Joining: " .. targetDun.name
+					pcall(function() Packets.dungeons.packets.requestJoin.send(targetDun.id) end)
+				else
+					info2.Text = "Outside -> " .. (smartReason or (targetDun and targetDun.name or "-"))
+				end
+			else
+				info2.Text = "Outside (Auto Join: OFF)"
+			end
+			task.wait(0.35)
+			continue
+		end
+
+		local folder = MobsFolder:FindFirstChild(dId)
+		if not folder then
+			info2.Text = "Missing folder: " .. dId
+			task.wait(0.3)
+			continue
+		end
+
+		local chosen, bestDist, totalSlots, aliveCount, highestMobHP = nil, math.huge, #folder:GetChildren(), 0, 0
+		for _, slot in ipairs(folder:GetChildren()) do
+			if isMobAlive(slot) then
+				aliveCount += 1
+				local mHp = getMobMaxOrCurrentHP(slot)
+				if mHp > highestMobHP then highestMobHP = mHp end
+				if hrp then
+					local d = (getMobPos(slot).Position - hrp.Position).Magnitude
+					if d < bestDist then
+						bestDist, chosen = d, slot
+					end
+				end
+			end
+		end
+
+		if getgenv().AutoLeaveIfWeak and (os.clock() - enteredDungeonTime >= 4) and myDmg > 0 and highestMobHP > 0 and myDmg < (highestMobHP * DAMAGE_RATIO_REQUIRED) then
+			weakDungeonCooldowns[dId] = os.clock() + WEAK_DUNGEON_COOLDOWN
+			smartCache.t = -math.huge -- cooldown เปลี่ยน ให้ Smart คำนวณดันใหม่ทันที
+			if os.clock() - lastLeaveTry >= 2.5 then
+				lastLeaveTry = os.clock()
+				info2.Text = string.format("Weak! (%s < %s) -> Leaving", myDmgStr, Utils.short(highestMobHP))
+				pcall(function()
+					if Packets.dungeons and Packets.dungeons.packets and Packets.dungeons.packets.requestLeave then
+						Packets.dungeons.packets.requestLeave.send()
+					end
+				end)
+			end
+			task.wait(0.4)
+			continue
+		end
+
+		if not getgenv().AutoDungeonAll then
+			info2.Text = "Auto Clear: OFF"
+			task.wait(0.3)
+			continue
+		end
+
+		if hrp and chosen then
+			local targetCF = getMobPos(chosen)
+			if chosen ~= lastTarget or (targetCF.Position - hrp.Position).Magnitude > 8 then
+				lastTarget = chosen
+				pcall(function()
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.CFrame = targetCF
+				end)
+			end
+			info2.Text = string.format("Target: %s (%d/%d)%s", chosen.Name, aliveCount, totalSlots, smartReason and (" | " .. smartReason) or "")
+		else
+			lastTarget = nil
+			info2.Text = string.format("Waiting mobs (0/%d)", totalSlots)
+		end
+		task.wait(0.25)
+	end
+end)
+end
+
+task.spawn(function()
+	local totalBought = 0
+	while sg.Parent do
+		local boughtThisCycle = false
+		local skippedNoMoney = false
+
+		for _, merchantName in ipairs(TRAVELING_MERCHANTS) do
+			if getgenv().AutoBuyMerchants[merchantName] then
+				local tType = Merchants:getTravelingType(merchantName)
+				local tClient = client.travelingMerchants and client.travelingMerchants[merchantName]
+				if tType and tClient and tClient.stocks then
+					for slot = 1, (tType.offerAmount or 3) do
+						local slotData = tClient.stocks[slot]
+						if slotData and slotData.offer and slotData.stock then
+							local offerId = slotData.offer()
+							local stockLeft = tonumber(slotData.stock()) or 0
+							if offerId and stockLeft > 0 then
+								local offerInfo = tType.offers and tType.offers[offerId]
+								local itemId = offerInfo and offerInfo.item
+								local itemCost = offerInfo and offerInfo.cost or 0
+								local itemInfo = itemId and Items:get(itemId)
+								local itemName = (itemInfo and itemInfo.name) or tostring(itemId)
+								local shouldBuy = true
+								if getgenv().AutoBuyOnlyUnowned and itemId and getOwnedAmount(itemId) > 0 then
+									shouldBuy = false
+								end
+								if shouldBuy then
+									if canAffordMerchantCost(tType, itemCost) then
+										boughtThisCycle = true
+										totalBought += 1
+										shopInfo.Text = string.format("Shop: ซื้อ [%s] %s (รวม %d)", merchantName, itemName, totalBought)
+										pcall(function()
+											Packets.merchants.packets.requestTravelingPurchase.send({
+												merchant = merchantName,
+												slot = slot,
+												rubies = false,
+											})
+										end)
+										task.wait(0.2)
+									else
+										skippedNoMoney = true
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
+		for _, merchantName in ipairs(NORMAL_MERCHANTS) do
+			if getgenv().AutoBuyMerchants[merchantName] then
+				local nType = Merchants:getType(merchantName)
+				local nClient = client.merchants and client.merchants[merchantName]
+				if nType and nType.stocks and nClient and nClient.inStock then
+					for stockId, stockInfo in pairs(nType.stocks) do
+						local key = tostring(stockId)
+						local inStock = (nClient.inStock[key] and tonumber(nClient.inStock[key]())) or 0
+						local curLevel = (nClient.stocks and nClient.stocks[key] and tonumber(nClient.stocks[key]())) or 0
+						local cap = tonumber(stockInfo.cap) or math.huge
+						if inStock > 0 and curLevel < cap then
+							if canAffordMerchantCost(nType, stockInfo.cost or 0) then
+								boughtThisCycle = true
+								totalBought += 1
+								shopInfo.Text = string.format("Shop: ซื้อ [%s] %s (รวม %d)", merchantName, tostring(stockInfo.name or key), totalBought)
+								pcall(function()
+									Packets.merchants.packets.requestPurchase.send({
+										merchant = merchantName,
+										stock = stockId,
+										rubies = false,
+									})
+								end)
+								task.wait(0.2)
+							else
+								skippedNoMoney = true
+							end
+						end
+					end
+				end
+			end
+		end
+
+		if not boughtThisCycle then
+			shopInfo.Text = skippedNoMoney and string.format("Shop: เงิน/ของขวัญไม่พอ (Bought: %d)", totalBought) or string.format("Shop: เฝ้ารอรีสต็อก (Bought: %d)", totalBought)
+		end
+		task.wait(SCAN_MERCHANT_INTERVAL)
+	end
+end)
+
+task.spawn(function()
+	local lastRefresh = 0
+	while sg.Parent do
+		local orderedTargets = getOrderedLabTargets()
+		if frame.Visible and qFrame.Visible and (os.clock() - lastRefresh >= 3) then
+			lastRefresh = os.clock()
+			refreshLabQueueList()
+		end
+		local craftedThisTick = false
+		if getgenv().AutoCraftLabPotions then
+			for _, entry in ipairs(orderedTargets) do
+				local nextLvlData = entry.data.levels[entry.curLvl + 1]
+				if nextLvlData and nextLvlData.req then
+					for itemId, reqAmt in pairs(nextLvlData.req) do
+						if trySmartCraft(itemId, reqAmt, 0) then
+							craftedThisTick = true
+							break
+						end
+					end
+				end
+				if craftedThisTick then break end
+			end
+		end
+		if craftedThisTick then
+			task.wait(0.35)
+			continue
+		end
+		if not getgenv().AutoCrimsonLab then
+			task.wait(1)
+			continue
+		end
+		local curResearch = tostring(client.crimsonLab.current() or "")
+		if curResearch ~= "" then
+			if math.ceil((client.crimsonLab.endTime() or 0) - workspace:GetServerTimeNow()) <= 0 then
+				pcall(function() Packets.crimsonLab.packets.requestResearchFinish.send() end)
+				task.wait(1)
+				refreshLabQueueList()
+			end
+		else
+			for _, entry in ipairs(orderedTargets) do
+				local nextLvlData = entry.data.levels[entry.curLvl + 1]
+				if nextLvlData and nextLvlData.req then
+					local hasAllItems = true
+					for itemId, reqAmt in pairs(nextLvlData.req) do
+						if not Bignum.gte(getLabItemCount(itemId), reqAmt) then
+							hasAllItems = false
+							break
+						end
+					end
+					if hasAllItems then
+						pcall(function() Packets.crimsonLab.packets.requestResearchStart.send({ research = entry.rawId }) end)
+						task.wait(1)
+						refreshLabQueueList()
+						break
+					end
+				end
+			end
+		end
+		task.wait(SCAN_LAB_INTERVAL)
+	end
+end)
+
+task.spawn(function()
+	local totalDunUpgraded = 0
+	while sg.Parent do
+		if not getgenv().AutoDungeonUpgrades then
+			upgInfo.Text = "Dun Upg: OFF"
+			task.wait(1)
+			continue
+		end
+		local upgradedThisCycle, currentCoinsStr = false, "?"
+		pcall(function()
+			for typeName, typeData in pairs(Upgrades:getAllTypes()) do
+				local pathStr = tostring(typeData.cost_config and typeData.cost_config.path or ""):lower()
+				if (tostring(typeName):lower():find("dungeon") or pathStr:find("dungeon")) and typeData.upgrades and client.upgrades and client.upgrades[typeName] then
+					local currencySignal = Utils.fromPath(client, typeData.cost_config.path)
+					local currencyVal = currencySignal and currencySignal()
+					if currencyVal ~= nil then
+						currentCoinsStr = Utils.short(currencyVal)
+						for upgId, upgData in pairs(typeData.upgrades) do
+							local upgSignal = client.upgrades[typeName][upgId]
+							if upgSignal then
+								local curLvl = upgSignal()
+								if curLvl < upgData.cap(curLvl, client) then
+									local reqOk = (not upgData.requirement) or upgData.requirement(client)
+									local unlockOk = (not upgData.unlock) or upgData.unlock(client)
+									local prevOk = true
+									if upgData.previous then
+										local prevSignal = client.upgrades[typeName][upgData.previous]
+										if not prevSignal or prevSignal() < (upgData.previousNeeded or 1) then prevOk = false end
+									end
+									if reqOk and unlockOk and prevOk and Bignum.gte(currencyVal, upgData.cost(curLvl)) then
+										upgradedThisCycle = true
+										totalDunUpgraded += 1
+										upgInfo.Text = string.format("Dun Upg: %s -> Lv.%d", tostring(upgData.name or upgId), curLvl + 1)
+										Packets.clientRemotes.packets.upgrade.send({ max = false, type = typeName, upgrade = upgId })
+										task.wait(0.25)
+										currencyVal = currencySignal()
+										currentCoinsStr = Utils.short(currencyVal)
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end)
+		if not upgradedThisCycle then
+			upgInfo.Text = string.format("Dun Upg: Coins %s | +%d%s", currentCoinsStr, totalDunUpgraded, isDungeonUpgradesAllDone() and " [MAX]" or "")
+		end
+		task.wait(SCAN_UPGRADE_INTERVAL)
+	end
+end)
+
+task.spawn(function()
+	local totalAuraRolled, lastDiceRefresh, rollFailStreak = 0, 0, 0
+	while sg.Parent do
+		if frame.Visible and dFrame.Visible and (os.clock() - lastDiceRefresh >= 2) then
+			lastDiceRefresh = os.clock()
+			refreshAuraDiceList()
+		end
+		if not getgenv().AutoRollAura then
+			auraInfo.Text = "Aura: OFF"
+			task.wait(0.5)
+			continue
+		end
+		local selectedCount, chosenDice, chosenDiceOwned = 0, nil, 0
+		for _, dInfo in ipairs(diceList) do
+			if getgenv().SelectedAuraDices[dInfo.key] == true then
+				selectedCount += 1
+				local owned = getLabItemCount(dInfo.item)
+				if owned > 0 and not chosenDice then
+					chosenDice, chosenDiceOwned = dInfo, owned
+				end
+			end
+		end
+		if selectedCount == 0 then
+			auraInfo.Text = "Aura: Select Dice first"
+			task.wait(0.5)
+			continue
+		end
+		if not chosenDice then
+			auraInfo.Text = string.format("Aura: Selected dice empty (%d)", selectedCount)
+			task.wait(0.6)
+			continue
+		end
+		auraInfo.Text = string.format("Aura: [%s] (x%s | %d)", chosenDice.name, Utils.short(chosenDiceOwned, 0), totalAuraRolled)
+		local sendAt = os.clock()
+		pcall(function() Packets.auras.packets.requestRoll.send(chosenDice.rawKey) end)
+
+		-- รอยืนยัน: จำนวน Dice ต้องลดลง ถึงจะถือว่าเซิร์ฟรับการสุ่มแล้ว
+		local acked = false
+		while os.clock() - sendAt < ROLL_ACK_TIMEOUT do
+			task.wait(0.1)
+			if not getgenv().AutoRollAura then break end
+			if getLabItemCount(chosenDice.item) < chosenDiceOwned then
+				acked = true
+				break
+			end
+		end
+
+		if acked then
+			rollFailStreak = 0
+			totalAuraRolled += 1
+			task.wait(ROLL_AURA_INTERVAL)
+		elseif getgenv().AutoRollAura then
+			-- เซิร์ฟไม่ตอบ (ติด cooldown / ถูกปฏิเสธ) -> ถอยเวลาเป็นทวีคูณ ไม่ยิงซ้ำรัวๆ
+			rollFailStreak += 1
+			local backoff = math.min(ROLL_BACKOFF_MAX, ROLL_AURA_INTERVAL * (2 ^ rollFailStreak))
+			auraInfo.Text = string.format("Aura: [%s] ไม่มีผล x%d -> พัก %.1fs", chosenDice.name, rollFailStreak, backoff)
+			task.wait(backoff)
+		end
+	end
+end)
+
+task.spawn(function()
+	local noRuneCycles = 0
+	while sg.Parent do
+		if not getgenv().AutoXmasLoop then
+			atRune = false
+			xmasStatusLbl.Text = "Status: Paused (กด XMAS Auto เพื่อเริ่ม)"
+			task.wait(0.5)
+			continue
+		end
+		local hrp = getHRP()
+		if not hrp then
+			atRune = false
+			xmasStatusLbl.Text = "Status: รอตัวละครโหลด..."
+			task.wait(0.5)
+			continue
+		end
+		-- Priority สูงสุด: เก็บกล่องที่ตกพื้นก่อน แล้วค่อยไปบ้าน/Rune
+		if getgenv().AutoCollectDrops then
+			local nDrops = collectAllDrops(xmasStatusLbl)
+			if nDrops > 0 then
+				atRune = false -- ออกจากจุด Rune แล้ว ให้วาร์ปกลับใหม่หลังเก็บเสร็จ
+				task.wait(0.1)
+				continue
+			end
+		end
+		if not xmasUsesRune() then
+			-- โหมด No Rune: เก็บของขวัญจากบ้านที่พร้อมรับวนไปเรื่อยๆ (ไม่สนค่า Min Presents / Collect Rounds)
+			isCollectingTrip, roundsDone, atRune = false, 0, false
+			local presentsNow = getCurrentPresents()
+			local readyHouses, totalHouses = getReadyHouses()
+			if #readyHouses > 0 then
+				noRuneCycles += 1
+				for i, house in ipairs(readyHouses) do
+					if not getgenv().AutoXmasLoop or xmasUsesRune() then break end
+					local htp = getHRP()
+					if not htp then break end
+					if isHouseReady(house) then
+						xmasStatusLbl.Text = string.format("[No Rune | รอบที่ %d] กำลังเก็บ %s (%d/%d)\nPresents: %s", noRuneCycles, house.Name, i, #readyHouses, formatShortNum(presentsNow))
+						collectHouse(htp, house)
+						waitUntilUnfrozen(POST_COLLECT_WAIT, xmasStatusLbl, house.Name, noRuneCycles, nil)
+					end
+				end
+				task.wait(0.1)
+			else
+				xmasStatusLbl.Text = string.format("[No Rune] รอบ้านพร้อมรับของ (0/%d)\nPresents: %s", totalHouses, formatShortNum(presentsNow))
+				task.wait(0.5)
+			end
+			continue
+		end
+
+		local presents = getCurrentPresents()
+		if not isCollectingTrip and presents ~= nil and presents < getgenv().MinPresentsThreshold then
+			isCollectingTrip = true
+			roundsDone = 0
+			atRune = false
+		end
+		if isCollectingTrip then
+			local readyHouses, totalHouses = getReadyHouses()
+			if #readyHouses > 0 then
+				atRune = false
+				roundsDone += 1
+				for i, house in ipairs(readyHouses) do
+					if not getgenv().AutoXmasLoop then break end
+					local htp = getHRP()
+					if not htp then break end
+					if isHouseReady(house) then
+						xmasStatusLbl.Text = string.format("[รอบ %d/%d] กำลังเก็บ %s (%d/%d)\nPresents: %s", roundsDone, getgenv().CollectRoundsPerTrip, house.Name, i, #readyHouses, formatShortNum(presents))
+						collectHouse(htp, house)
+						waitUntilUnfrozen(POST_COLLECT_WAIT, xmasStatusLbl, house.Name, roundsDone, getgenv().CollectRoundsPerTrip)
+					end
+				end
+				if roundsDone >= getgenv().CollectRoundsPerTrip then
+					isCollectingTrip = false
+					roundsDone = 0
+					atRune = false
+				end
+			else
+				if isCharacterFrozen() then
+					xmasStatusLbl.Text = "กำลังรอตัวละครหายชะงักก่อนไปสุ่ม Rune..."
+					task.wait(0.2)
+					continue
+				end
+				local buyPart, runeName = getSelectedRuneBuyPart()
+				if buyPart then
+					if lastRuneName ~= runeName then
+						lastRuneName = runeName
+						atRune = false
+					end
+					if not atRune or (hrp.Position - buyPart.Position).Magnitude > 12 then
+						warpToRuneOnce(hrp, buyPart)
+						atRune = true
+					end
+					xmasStatusLbl.Text = string.format("[รอบ %d/%d] รอบ้านรีเซ็ต (0/%d) -> แวะสุ่ม %s Rune\nPresents: %s", roundsDone, getgenv().CollectRoundsPerTrip, totalHouses, runeName, formatShortNum(presents))
+				else
+					xmasStatusLbl.Text = string.format("[ทริปเก็บบ้าน %d/%d] รอบ้านรีเซ็ต (0/%d)\nPresents: %s", roundsDone, getgenv().CollectRoundsPerTrip, totalHouses, formatShortNum(presents))
+				end
+				task.wait(0.5)
+			end
+		else
+			if isCharacterFrozen() then
+				xmasStatusLbl.Text = "กำลังรอตัวละครหายชะงักก่อนกลับ Rune..."
+				task.wait(0.2)
+				continue
+			end
+			local buyPart, runeName = getSelectedRuneBuyPart()
+			if not buyPart then
+				xmasStatusLbl.Text = string.format("ไม่พบปุ่ม workspace.Buttons.%s.Buy", runeName)
+				task.wait(0.5)
+				continue
+			end
+			if lastRuneName ~= runeName then
+				lastRuneName = runeName
+				atRune = false
+			end
+			if not atRune or (hrp.Position - buyPart.Position).Magnitude > 12 then
+				warpToRuneOnce(hrp, buyPart)
+				atRune = true
+			end
+			xmasStatusLbl.Text = string.format("ยืนสุ่ม %s Rune แบบชิวๆ\nPresents: %s (ไปเก็บ %d รอบเมื่อ < %s)", runeName, formatShortNum(presents), getgenv().CollectRoundsPerTrip, formatShortNum(getgenv().MinPresentsThreshold))
+			task.wait(0.5)
+		end
+	end
+end)
