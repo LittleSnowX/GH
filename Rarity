@@ -1,7 +1,7 @@
 --[[
 	Rarity RNG
 	Made by VOXX
-	Release v1.0
+	Release v1.1
 	Config: im_.vox/<UserId>.json  (+ <UserId>_items.json)
 ]]
 
@@ -630,12 +630,34 @@ local function getHouseTouchPart(house)
 	return house:FindFirstChild("Circle") or house:FindFirstChild("Touch") or house:FindFirstChild("Main") or house.PrimaryPart or house:FindFirstChildWhichIsA("BasePart", true)
 end
 
+-- วาร์ปแบบตัวตั้งตรง: ยืนบนหน้าบนของ part, หันตามทิศเดิม (หมุนแกน Y เท่านั้น ไม่เอาการเอียงของ part มา)
+-- รีเซ็ตความเร็วเชิงเส้น/เชิงมุม และพยุงตัวละครไม่ให้ค้างท่าล้ม/ลอย
+local function uprightTeleport(hrp, part, dx)
+	local hum = getHumanoid()
+	local look = hrp.CFrame.LookVector
+	local flat = Vector3.new(look.X, 0, look.Z)
+	flat = flat.Magnitude > 1e-3 and flat.Unit or Vector3.new(0, 0, -1)
+	local cf, sz = part.CFrame, part.Size
+	local halfH = (math.abs(cf.UpVector.Y) * sz.Y + math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.LookVector.Y) * sz.Z) / 2
+	local standH = (hum and hum.HipHeight or 2) + hrp.Size.Y / 2
+	local pos = Vector3.new(part.Position.X + (dx or 0), part.Position.Y + halfH + standH + 0.3, part.Position.Z)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.lookAt(pos, pos + flat)
+	if hum then
+		hum.PlatformStand = false
+		local st = hum:GetState()
+		if st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.Ragdoll or st == Enum.HumanoidStateType.Physics then
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
+	end
+end
+
 local function collectHouse(hrp, house)
 	local part = getHouseTouchPart(house)
 	if not hrp or not part then return end
 	pcall(function()
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.CFrame = part.CFrame * CFrame.new(0, 3, 0)
+		uprightTeleport(hrp, part)
 	end)
 	task.wait(0.15)
 	if firetouchinterest then
@@ -690,8 +712,7 @@ end
 local function warpToRuneOnce(hrp, buyPart)
 	if hrp and buyPart then
 		pcall(function()
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			hrp.CFrame = buyPart.CFrame * CFrame.new(0, 3, 0)
+			uprightTeleport(hrp, buyPart)
 			if firetouchinterest then
 				firetouchinterest(hrp, buyPart, 0)
 				task.wait(0.05)
@@ -750,8 +771,7 @@ local function collectDrop(hrp, drop)
 	local part = getDropPart(drop)
 	if not hrp or not part then return end
 	pcall(function()
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.CFrame = part.CFrame * CFrame.new(0, 2, 0)
+		uprightTeleport(hrp, part)
 	end)
 	task.wait(0.08)
 	if firetouchinterest then
@@ -2646,8 +2666,7 @@ task.spawn(function()
 			if hrp and buyPart then
 				wiggleStep = -wiggleStep
 				pcall(function()
-					hrp.AssemblyLinearVelocity = Vector3.zero
-					hrp.CFrame = buyPart.CFrame * CFrame.new(wiggleStep * 0.25, 3, 0)
+					uprightTeleport(hrp, buyPart, wiggleStep * 0.25)
 					if firetouchinterest then
 						firetouchinterest(hrp, buyPart, 0)
 						task.wait(0.05)
