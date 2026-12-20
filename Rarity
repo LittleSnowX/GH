@@ -1,7 +1,7 @@
 --[[
 	Rarity RNG
 	Made by VOXX
-	Release v1.1
+	Release v2.1.0  (UI: Cascade by cascadeui)
 	Config: im_.vox/<UserId>.json  (+ <UserId>_items.json)
 ]]
 
@@ -44,6 +44,7 @@ getgenv().AutoRollAura = false
 getgenv().SelectedAuraDices = getgenv().SelectedAuraDices or {}
 getgenv().AutoXmasLoop = false
 getgenv().AutoCollectDrops = false
+getgenv().AutoExecEnabled = false
 getgenv().XmasSelectedRune = getgenv().XmasSelectedRune or "Santa"
 getgenv().MinPresentsThreshold = getgenv().MinPresentsThreshold or 10000000
 getgenv().CollectRoundsPerTrip = getgenv().CollectRoundsPerTrip or 3
@@ -1123,394 +1124,391 @@ loadItemState()
 end
 
 -- ==========================================
--- UI
+-- UI (Cascade)  https://github.com/cascadeui/Cascade
 -- ==========================================
 local C = {
-	BG = Color3.fromRGB(13, 15, 23),
-	CARD = Color3.fromRGB(23, 26, 39),
-	CARD2 = Color3.fromRGB(30, 34, 50),
-	STROKE = Color3.fromRGB(44, 50, 72),
-	OFF = Color3.fromRGB(42, 47, 66),
-	ON = Color3.fromRGB(38, 166, 104),
-	BLUE = Color3.fromRGB(62, 128, 238),
-	RED = Color3.fromRGB(205, 70, 86),
-	PURPLE = Color3.fromRGB(134, 90, 216),
-	ORANGE = Color3.fromRGB(224, 140, 42),
-	ACCENT = Color3.fromRGB(122, 140, 255),
-	TEXT = Color3.fromRGB(236, 241, 255),
-	MUTED = Color3.fromRGB(150, 161, 190),
+	CARD = Color3.fromRGB(26, 26, 30),
+	OFF = Color3.fromRGB(40, 40, 46),
+	ACCENT = Color3.fromRGB(10, 132, 255),
 }
 
--- connection ที่ผูกกับ UserInputService ต้องตัดทิ้งเมื่อรันสคริปต์ซ้ำ
-local UI = {}
-UI.uiConns = {}
+local UI = { mute = true, uiConns = {} }
 function UI.track(conn)
 	table.insert(UI.uiConns, conn)
 	return conn
 end
 
-UI.layoutCounter = setmetatable({}, { __mode = "k" })
-function UI.nextOrder(parent)
-	local n = (UI.layoutCounter[parent] or 0) + 1
-	UI.layoutCounter[parent] = n
-	return n
+-- รันโค้ดโดยไม่ให้ callback ของ component ทำงาน (ใช้ตอนตั้งค่าแสดงผลจากโค้ด)
+function UI.silent(fn)
+	local prev = UI.mute
+	UI.mute = true
+	local ok, err = pcall(fn)
+	UI.mute = prev
+	if not ok then warn("[Rarity RNG] UI: " .. tostring(err)) end
 end
 
-function UI.styleCornerStroke(obj, radius, strokeColor)
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius or 8)
-	c.Parent = obj
-	if strokeColor then
-		local st = Instance.new("UIStroke")
-		st.Color = strokeColor
-		st.Thickness = 1
-		st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		st.Parent = obj
-		return st
+-- ข้อความใน Cascade เป็น RichText: escape ตัว < > & ไม่ให้พัง
+local function esc(s)
+	s = tostring(s)
+	s = s:gsub("&", "&amp;")
+	s = s:gsub("<", "&lt;")
+	s = s:gsub(">", "&gt;")
+	return s
+end
+UI.esc = esc
+
+function UI.signal()
+	local s = { _h = {} }
+	function s:Connect(fn)
+		table.insert(self._h, fn)
+		return { Disconnect = function() end }
 	end
-	return nil
-end
-
-function UI.makeBtn(parent, text, size, pos, bgColor, textSize)
-	local btn = Instance.new("TextButton")
-	btn.Size = size
-	btn.Position = pos or UDim2.new()
-	btn.BackgroundColor3 = bgColor or C.OFF
-	btn.Text = text
-	btn.TextColor3 = C.TEXT
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = textSize or 11
-	btn.AutoButtonColor = false
-	btn.BorderSizePixel = 0
-	btn.LayoutOrder = UI.nextOrder(parent)
-	btn.Parent = parent
-	local st = UI.styleCornerStroke(btn, 7, C.STROKE)
-	btn.MouseEnter:Connect(function() st.Color = C.ACCENT end)
-	btn.MouseLeave:Connect(function()
-		st.Color = C.STROKE
-		st.Thickness = 1
-	end)
-	btn.MouseButton1Down:Connect(function() st.Thickness = 2 end)
-	btn.MouseButton1Up:Connect(function() st.Thickness = 1 end)
-	return btn
-end
-
-function UI.makeInput(parent, size, text, placeholder)
-	local tb = Instance.new("TextBox")
-	tb.Size = size
-	tb.BackgroundColor3 = C.BG
-	tb.TextColor3 = Color3.fromRGB(255, 225, 130)
-	tb.PlaceholderColor3 = C.MUTED
-	tb.Font = Enum.Font.GothamBold
-	tb.TextSize = 11
-	tb.PlaceholderText = placeholder or ""
-	tb.Text = text or ""
-	tb.ClearTextOnFocus = false
-	tb.BorderSizePixel = 0
-	tb.LayoutOrder = UI.nextOrder(parent)
-	tb.Parent = parent
-	UI.styleCornerStroke(tb, 7, C.STROKE)
-	return tb
-end
-
-function UI.makeSectionLabel(parent, text)
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, 0, 0, 14)
-	lbl.BackgroundTransparency = 1
-	lbl.Text = text
-	lbl.TextColor3 = C.ACCENT
-	lbl.Font = Enum.Font.GothamBold
-	lbl.TextSize = 10
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.LayoutOrder = UI.nextOrder(parent)
-	lbl.Parent = parent
-	return lbl
-end
-
-function UI.makeInfoLbl(parent, text, color, height)
-	local l = Instance.new("TextLabel")
-	l.Size = UDim2.new(1, 0, 0, height or 16)
-	l.BackgroundTransparency = 1
-	l.Text = text
-	l.TextColor3 = color or C.MUTED
-	l.Font = Enum.Font.Gotham
-	l.TextSize = 11
-	l.TextTruncate = Enum.TextTruncate.AtEnd
-	l.TextXAlignment = Enum.TextXAlignment.Left
-	l.LayoutOrder = UI.nextOrder(parent)
-	l.Parent = parent
-	return l
-end
-
-function UI.makeCard(parent, title)
-	local card = Instance.new("Frame")
-	card.Size = UDim2.new(1, 0, 0, 0)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.BackgroundColor3 = C.CARD
-	card.BorderSizePixel = 0
-	card.LayoutOrder = UI.nextOrder(parent)
-	card.Parent = parent
-	UI.styleCornerStroke(card, 10, C.STROKE)
-	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 10)
-	pad.PaddingBottom = UDim.new(0, 10)
-	pad.PaddingLeft = UDim.new(0, 10)
-	pad.PaddingRight = UDim.new(0, 10)
-	pad.Parent = card
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 8)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.Parent = card
-	if title then UI.makeSectionLabel(card, title) end
-	return card
-end
-
-function UI.makeRow(parent, height)
-	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, 0, 0, height or 30)
-	row.BackgroundTransparency = 1
-	row.BorderSizePixel = 0
-	row.LayoutOrder = UI.nextOrder(parent)
-	row.Parent = parent
-	local list = Instance.new("UIListLayout")
-	list.FillDirection = Enum.FillDirection.Horizontal
-	list.Padding = UDim.new(0, 6)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.VerticalAlignment = Enum.VerticalAlignment.Center
-	list.Parent = row
-	return row
-end
-
--- ปุ่มเรียงแถว: specs = { {text, color, weight}, ... } กว้างตามน้ำหนัก
-function UI.rowBtns(row, specs, textSize)
-	local total, n = 0, #specs
-	for _, sp in ipairs(specs) do total += sp[3] or 1 end
-	local out = {}
-	for i, sp in ipairs(specs) do
-		local frac = (sp[3] or 1) / total
-		out[i] = UI.makeBtn(row, sp[1], UDim2.new(frac, -6 * (n - 1) * frac, 1, 0), nil, sp[2], textSize or 11)
+	function s:Fire(...)
+		for _, fn in ipairs(self._h) do task.spawn(fn, ...) end
 	end
-	return table.unpack(out)
+	return s
 end
 
--- ---------- ScreenGui + หน้าต่างหลัก ----------
-local parentGui = (gethui and gethui()) or CoreGui
-for _, oldName in ipairs({ "RarityRNG", "AutoDungeonFullUI", "AutoMerchantBuyUI", "DungeonDebugTP", "XmasEventLoopUI", "XmasSuiteUI" }) do
-	local old = parentGui:FindFirstChild(oldName)
+function UI.inst(container)
+	if typeof(container) == "Instance" then return container end
+	local ok, i = pcall(function() return container.__instance end)
+	return ok and i or nil
+end
+
+-- ---------- โหลดไลบรารี Cascade (ปักเวอร์ชัน + แคชในเครื่อง) ----------
+local cascade
+do
+	local VERSION = "v1.4.0"
+	local URL_PIN = "https://github.com/cascadeui/Cascade/releases/download/" .. VERSION .. "/dist.luau"
+	local URL_LATEST = "https://github.com/cascadeui/Cascade/releases/latest/download/dist.luau"
+	local CACHE_DIR, CACHE_FILE = "im_.vox", "im_.vox/cascade_" .. VERSION .. ".luau"
+	local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+
+	local function compile(src)
+		if type(src) ~= "string" or #src < 1000 then return nil end
+		local fn = loadstring(src, "Cascade")
+		if not fn then return nil end
+		local ok, lib = pcall(fn)
+		if ok and type(lib) == "table" and lib.New then return lib end
+		return nil
+	end
+	local function fetch(url)
+		local ok, res = pcall(function() return game:HttpGet(url) end)
+		if ok and type(res) == "string" then return res end
+		ok, res = pcall(function() return game:HttpGetAsync(url) end)
+		if ok and type(res) == "string" then return res end
+		return nil
+	end
+
+	local src = fetch(URL_PIN)
+	cascade = compile(src)
+	if cascade and canFile then
+		pcall(function()
+			if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(CACHE_DIR) then makefolder(CACHE_DIR) end
+			writefile(CACHE_FILE, src)
+		end)
+	end
+	if not cascade and canFile then
+		local okc, has = pcall(isfile, CACHE_FILE)
+		if okc and has then
+			local okr, cached = pcall(readfile, CACHE_FILE)
+			if okr then cascade = compile(cached) end
+		end
+	end
+	if not cascade then cascade = compile(fetch(URL_LATEST)) end
+	if not cascade then
+		error("[Rarity RNG] โหลดไลบรารี UI (Cascade) ไม่สำเร็จ: เช็กอินเทอร์เน็ต/executor ที่รองรับ HttpGet แล้วรันใหม่", 0)
+	end
+end
+
+-- ---------- ScreenGui (ปุ่มไอคอน + ตัวบอกอายุสคริปต์) และแอป Cascade ----------
+UI.parentGui = (gethui and gethui()) or CoreGui
+for _, oldName in ipairs({ "RarityRNG", "RarityRNG_UI", "AutoDungeonFullUI", "AutoMerchantBuyUI", "DungeonDebugTP", "XmasEventLoopUI", "XmasSuiteUI" }) do
+	local old = UI.parentGui:FindFirstChild(oldName)
 	if old then old:Destroy() end
 end
 
 local sg = Instance.new("ScreenGui")
 sg.Name = "RarityRNG"
 sg.ResetOnSpawn = false
-sg.Parent = parentGui
+sg.DisplayOrder = 250
+sg.Parent = UI.parentGui
+
+local app = cascade.New({
+	Theme = cascade.Themes.Dark,
+	Accent = cascade.Accents.Blue,
+	WindowPill = false,
+})
+pcall(function() app.Name = "RarityRNG_UI" end)
+
 sg.Destroying:Connect(function()
 	for _, c in ipairs(UI.uiConns) do pcall(function() c:Disconnect() end) end
+	pcall(function() app.__instance:Destroy() end)
 end)
 
+local window
+do
 local vpSize = Vector2.new(1280, 720)
 pcall(function() vpSize = workspace.CurrentCamera.ViewportSize end)
-local WIN_W = math.clamp(vpSize.X - 24, 420, 620)
-local WIN_H = math.clamp(vpSize.Y - 90, 260, 392)
+local isTouch = UserInputService.TouchEnabled
+local WIN_W = math.clamp(vpSize.X - 40, 380, isTouch and 600 or 820)
+local WIN_H = math.clamp(vpSize.Y - 80, 270, isTouch and 340 or 540)
 
-local frame = Instance.new("Frame")
-frame.Name = "Window"
-frame.AnchorPoint = Vector2.new(0.5, 0)
-frame.Size = UDim2.fromOffset(WIN_W, WIN_H)
-frame.Position = UDim2.new(0.5, 0, 0, 68)
-frame.BackgroundColor3 = C.BG
-frame.BorderSizePixel = 0
-frame.Active = true
-frame.Parent = sg
-UI.styleCornerStroke(frame, 12, C.STROKE)
-
-local header = Instance.new("Frame")
-header.Size = UDim2.new(1, 0, 0, 40)
-header.BackgroundTransparency = 1
-header.Parent = frame
-
-do
-local accentDot = Instance.new("Frame")
-accentDot.Size = UDim2.fromOffset(8, 8)
-accentDot.Position = UDim2.fromOffset(14, 16)
-accentDot.BackgroundColor3 = C.ACCENT
-accentDot.BorderSizePixel = 0
-accentDot.Parent = header
-Instance.new("UICorner", accentDot).CornerRadius = UDim.new(1, 0)
-
-local titleLbl = Instance.new("TextLabel")
-titleLbl.Size = UDim2.fromOffset(96, 40)
-titleLbl.Position = UDim2.fromOffset(30, 0)
-titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "Rarity RNG"
-titleLbl.TextColor3 = C.TEXT
-titleLbl.Font = Enum.Font.GothamBold
-titleLbl.TextSize = 14
-titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-titleLbl.Parent = header
-
--- ชื่อสคริปต์ + ผู้สร้าง แสดงเป็นสีรุ้ง (RGB) วนสี
-local creditLbl = Instance.new("TextLabel")
-creditLbl.Size = UDim2.fromOffset(110, 40)
-creditLbl.Position = UDim2.fromOffset(128, 0)
-creditLbl.BackgroundTransparency = 1
-creditLbl.Text = "Made by VOXX"
-creditLbl.TextColor3 = C.TEXT
-creditLbl.Font = Enum.Font.GothamBold
-creditLbl.TextSize = 11
-creditLbl.TextXAlignment = Enum.TextXAlignment.Left
-creditLbl.Parent = header
-UI.track(game:GetService("RunService").Heartbeat:Connect(function()
-	if not frame.Visible then return end
-	local t = os.clock() * 0.35
-	titleLbl.TextColor3 = Color3.fromHSV(t % 1, 0.75, 1)
-	creditLbl.TextColor3 = Color3.fromHSV((t + 0.5) % 1, 0.75, 1)
-end))
-
-local headerLine = Instance.new("Frame")
-headerLine.Size = UDim2.new(1, -20, 0, 1)
-headerLine.Position = UDim2.new(0, 10, 0, 40)
-headerLine.BackgroundColor3 = C.STROKE
-headerLine.BorderSizePixel = 0
-headerLine.Parent = frame
-
-local sideLine = Instance.new("Frame")
-sideLine.Size = UDim2.new(0, 1, 1, -58)
-sideLine.Position = UDim2.new(0, 118, 0, 48)
-sideLine.BackgroundColor3 = C.STROKE
-sideLine.BorderSizePixel = 0
-sideLine.Parent = frame
+window = app:Window({
+	Title = "Rarity RNG",
+	Subtitle = "Made by VOXX",
+	Size = UDim2.fromOffset(WIN_W, WIN_H),
+	Draggable = true,
+	CanExit = false,
+	UIBlur = false, -- เอฟเฟกต์เบลอของ Cascade หนักมาก (ตามหน้าต่างทุกเฟรม) ปิดไว้เพื่อลดอาการแลค
+})
 end
 
-local side = Instance.new("Frame")
-side.Size = UDim2.new(0, 104, 1, -56)
-side.Position = UDim2.fromOffset(8, 48)
-side.BackgroundTransparency = 1
-side.Parent = frame
-local sideList = Instance.new("UIListLayout")
-sideList.Padding = UDim.new(0, 4)
-sideList.SortOrder = Enum.SortOrder.LayoutOrder
-sideList.Parent = side
+-- ชื่อสคริปต์ + ผู้สร้าง เป็นสี RGB วนสี
+pcall(function()
+	local tb = window.Structures.Titlebar
+	local t1, t2 = tb.Title, tb.Subtitle
+	local lastTick = 0
+	UI.track(game:GetService("RunService").Heartbeat:Connect(function()
+		if not window.Visible then return end
+		local now = os.clock()
+		if now - lastTick < 0.05 then return end -- อัปเดตสี ~20 ครั้ง/วินาที พอ ไม่ต้องทุกเฟรม
+		lastTick = now
+		local t = now * 0.35
+		t1.TextColor3 = Color3.fromHSV(t % 1, 0.7, 1)
+		t2.TextColor3 = Color3.fromHSV((t + 0.5) % 1, 0.7, 1)
+	end))
+end)
 
-local content = Instance.new("Frame")
-content.Size = UDim2.new(1, -132, 1, -56)
-content.Position = UDim2.fromOffset(126, 48)
-content.BackgroundTransparency = 1
-content.ClipsDescendants = true
-content.Parent = frame
+-- ให้โค้ดเดิมใช้ frame.Visible / P.X.Visible ได้ต่อ
+local frame = setmetatable({}, { __index = function(_, k)
+	if k == "Visible" then return window.Visible end
+end })
+function UI.pageProxy(tab)
+	return setmetatable({}, { __index = function(_, k)
+		if k == "Visible" then return tab.Selected == true end
+	end })
+end
 
--- ลากหน้าต่างด้วยแถบหัว (ใช้ได้ทั้งเมาส์/ทัช)
-function UI.makeDraggable(handle, target)
-	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
-	handle.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging, dragInput = true, input
-			dragStart = Vector2.new(input.Position.X, input.Position.Y)
-			startPos = target.Position
-		end
+function UI.notify(title, sub)
+	pcall(function()
+		app:Notification({ Title = esc(title), Subtitle = esc(sub or ""), Duration = 5 })
 	end)
-	UI.track(UserInputService.InputChanged:Connect(function(input)
-		if not dragging then return end
-		if input.UserInputType == Enum.UserInputType.MouseMovement or input == dragInput then
-			local d = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-		end
-	end))
-	UI.track(UserInputService.InputEnded:Connect(function(input)
-		if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
-			dragging = false
-		end
-	end))
-end
-UI.makeDraggable(header, frame)
-
--- ---------- ระบบหน้า (sidebar) ----------
-UI.pages, UI.navButtons = {}, {}
-
-function UI.makePage(name)
-	local page = Instance.new("ScrollingFrame")
-	page.Name = name
-	page.Size = UDim2.fromScale(1, 1)
-	page.BackgroundTransparency = 1
-	page.BorderSizePixel = 0
-	page.ScrollBarThickness = 4
-	page.ScrollBarImageColor3 = C.STROKE
-	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
-	page.CanvasSize = UDim2.new()
-	page.ScrollingDirection = Enum.ScrollingDirection.Y
-	page.Visible = false
-	page.Parent = content
-	local pad = Instance.new("UIPadding")
-	pad.PaddingRight = UDim.new(0, 8)
-	pad.PaddingBottom = UDim.new(0, 6)
-	pad.Parent = page
-	local list = Instance.new("UIListLayout")
-	list.Padding = UDim.new(0, 8)
-	list.SortOrder = Enum.SortOrder.LayoutOrder
-	list.Parent = page
-	UI.pages[name] = page
-	return page
 end
 
-function UI.showPage(name)
-	for pname, page in pairs(UI.pages) do
-		page.Visible = pname == name
-		local nb = UI.navButtons[pname]
-		if nb then
-			local on = pname == name
-			nb.btn.BackgroundTransparency = on and 0 or 1
-			nb.btn.TextColor3 = on and C.TEXT or C.MUTED
-			nb.bar.Visible = on
-		end
+-- ---------- ตัวสร้างแถว/คอนโทรล (ห่อ API เดิมแบบ .Text / .MouseButton1Click) ----------
+do
+local function rgb(r, g, b) return Color3.fromRGB(r, g, b) end
+UI.COL = {
+	blue = rgb(10, 132, 255), green = rgb(48, 209, 88), orange = rgb(255, 159, 10), red = rgb(255, 69, 58),
+	purple = rgb(191, 90, 242), pink = rgb(255, 55, 95), teal = rgb(90, 200, 250), gray = rgb(120, 120, 128), yellow = rgb(255, 204, 0),
+}
+local K = UI.COL
+UI.ICONS = {
+	["Priority"] = { "target", K.blue }, ["Dungeon"] = { "flame", K.orange }, ["Action"] = { "boltFill", K.gray },
+	["Auto Clear"] = { "flame", K.red }, ["Auto Join"] = { "arrowRightCircleFill", K.blue },
+	["Selected Dungeon"] = { "mappinCircleFill", K.teal }, ["Smart"] = { "wandAndStars", K.purple },
+	["Auto Leave If Weak (DMG < 25% MaxHP)"] = { "shieldFill", K.orange }, ["All Done -> Auto Thorn Rune"] = { "leaf", K.green },
+	["Lab"] = { "flask", K.pink }, ["Craft"] = { "hammerFill", K.orange }, ["Dun Upg"] = { "chartBar", K.green },
+	["Upgrade"] = { "infoCircleFill", K.gray }, ["After Queue"] = { "listBullet", K.blue }, ["Queue"] = { "trashFill", K.red },
+	["Traveling Mode"] = { "cart", K.orange }, ["Shop"] = { "bagFill", K.blue },
+	["Aura Roll"] = { "diceFill", K.purple }, ["Aura"] = { "sparkles", K.purple }, ["Dice Selection"] = { "listBullet", K.blue },
+	["XMAS Auto"] = { "gift", K.red }, ["XMAS Auto (Snow)"] = { "gift", K.red }, ["XMAS Auto (Santa)"] = { "gift", K.red }, ["XMAS Auto (No Rune)"] = { "gift", K.red },
+	["Rune"] = { "snowflake", K.teal }, ["Collect Floor Drops"] = { "tray", K.green }, ["Min Presents"] = { "scope", K.orange },
+	["Collect Rounds"] = { "arrowClockwise", K.blue }, ["Status"] = { "infoCircleFill", K.gray }, ["Info"] = { "infoCircleFill", K.gray },
+	["Anti-AFK & Block Rejoin"] = { "powerCircleFill", K.green }, ["Auto Execute"] = { "boltFill", K.orange },
+	["Auto Execute Status"] = { "infoCircleFill", K.gray }, ["Loader"] = { "docOnDoc", K.blue }, ["One-liner"] = { "link", K.teal },
+	["Accent"] = { "paintpalette", K.pink }, ["Config"] = { "gear", K.gray }, ["Path"] = { "docOnDoc", K.gray },
+	["Rarity RNG"] = { "crownFill", K.yellow },
+}
+end
+
+function UI.row(form, title, sub, icon)
+	local row = form:Row({ SearchIndex = title })
+	local left = row:Left()
+	local spec = icon or UI.ICONS[title]
+	if spec then
+		pcall(function()
+			left:ImageSurface({ Image = cascade.Symbols[spec[1]], SurfaceColor = spec[2] })
+		end)
 	end
+	local ts = left:TitleStack({ Title = esc(title), Subtitle = (sub and sub ~= "") and esc(sub) or nil })
+	return row, ts
 end
 
-function UI.makeNav(name, label)
-	local b = Instance.new("TextButton")
-	b.Size = UDim2.new(1, 0, 0, 32)
-	b.BackgroundColor3 = C.CARD2
-	b.BackgroundTransparency = 1
-	b.Text = "  " .. label
-	b.TextXAlignment = Enum.TextXAlignment.Left
-	b.Font = Enum.Font.GothamBold
-	b.TextSize = 12
-	b.TextColor3 = C.MUTED
-	b.AutoButtonColor = false
-	b.BorderSizePixel = 0
-	b.LayoutOrder = UI.nextOrder(side)
-	b.Parent = side
-	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
-	local bar = Instance.new("Frame")
-	bar.Size = UDim2.fromOffset(3, 16)
-	bar.Position = UDim2.new(0, 0, 0.5, -8)
-	bar.BackgroundColor3 = C.ACCENT
-	bar.BorderSizePixel = 0
-	bar.Visible = false
-	bar.Parent = b
-	Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
-	UI.navButtons[name] = { btn = b, bar = bar }
-	b.MouseButton1Click:Connect(function() UI.showPage(name) end)
+-- สวิตช์ ON/OFF: ตั้ง .Text = "ชื่อ: ON" จะอัปเดตทั้งชื่อและตำแหน่งสวิตช์ (ไม่ยิง callback)
+function UI.proxyToggle(container, ts, row)
+	local click = UI.signal()
+	local comp = container:Toggle({
+		Value = false,
+		ValueChanged = function(_, v)
+			if UI.mute then return end
+			click:Fire(v)
+		end,
+	})
+	local text = ""
+	return setmetatable({ MouseButton1Click = click }, {
+		__index = function(_, k)
+			if k == "Text" then return text
+			elseif k == "Visible" then return row and row.Visible
+			elseif k == "On" then return comp.Value == true end
+		end,
+		__newindex = function(_, k, v)
+			if k == "Text" then
+				text = tostring(v)
+				local base, st = string.match(text, "^(.-):%s*(O[NF]+)$")
+				if ts then ts.Title = esc(base or text) end
+				if st then
+					local want = st == "ON"
+					if comp.Value ~= want then UI.silent(function() comp.Value = want end) end
+				end
+			elseif k == "Visible" and row then
+				row.Visible = v
+			end
+		end,
+	})
+end
+
+function UI.toggleRow(form, text, sub, icon)
+	local base = string.match(text, "^(.-):%s*O[NF]+$") or text
+	local row, ts = UI.row(form, base, sub, icon)
+	local p = UI.proxyToggle(row:Right(), ts, row)
+	p.Text = text
+	return p
+end
+
+-- สวิตช์ 2 โหมด: Set(on) เปลี่ยนคำอธิบายตามโหมด
+function UI.modeRow(form, title, offText, onText)
+	local row, ts = UI.row(form, title, offText)
+	local click = UI.signal()
+	local comp = row:Right():Toggle({
+		Value = false,
+		ValueChanged = function(_, v)
+			if UI.mute then return end
+			click:Fire(v)
+		end,
+	})
+	local p = { MouseButton1Click = click }
+	function p:Set(on)
+		on = on == true
+		ts.Subtitle = esc(on and onText or offText)
+		if comp.Value ~= on then UI.silent(function() comp.Value = on end) end
+	end
+	return p
+end
+
+function UI.proxyButton(container, label, state)
+	local click = UI.signal()
+	local comp = container:Button({
+		Label = esc(label),
+		State = state or "Secondary",
+		Pushed = function() click:Fire() end,
+	})
+	return setmetatable({ MouseButton1Click = click }, {
+		__index = function(_, k)
+			if k == "Text" then return label end
+		end,
+		__newindex = function(_, k, v)
+			if k == "Text" then
+				label = tostring(v)
+				comp.Label = esc(label)
+			end
+		end,
+	})
+end
+
+function UI.buttonRow(form, title, sub, label, state)
+	local row, ts = UI.row(form, title, sub)
+	return UI.proxyButton(row:Right(), label, state), row, ts
+end
+
+-- ช่องกรอก: .Text อ่าน/เขียนค่า, .FocusLost ทำงานเมื่อกรอกเสร็จและค่าเปลี่ยน
+function UI.proxyInput(container, text, placeholder, width)
+	local fl = UI.signal()
+	local cur = text or ""
+	local comp = container:TextField({
+		Value = cur,
+		Placeholder = placeholder or "",
+		ValueChanged = function(_, v)
+			cur = tostring(v or "")
+			if UI.mute then return end
+			fl:Fire()
+		end,
+	})
+	if width then pcall(function() comp.Size = UDim2.fromOffset(width, 22) end) end
+	return setmetatable({ FocusLost = fl }, {
+		__index = function(_, k)
+			if k == "Text" then return cur end
+		end,
+		__newindex = function(_, k, v)
+			if k == "Text" then
+				cur = tostring(v)
+				UI.silent(function() comp.Value = cur end)
+			end
+		end,
+	})
+end
+
+function UI.inputRow(form, title, sub, text, placeholder)
+	local row = UI.row(form, title, sub)
+	return UI.proxyInput(row:Right(), text, placeholder)
+end
+
+-- แถวข้อความสถานะ: .Text = "..." แสดงเป็นบรรทัดรอง
+function UI.info(form, title, text)
+	local row, ts = UI.row(form, title, (text and text ~= "") and text or "-")
+	local cur = text or ""
+	return setmetatable({}, {
+		__index = function(_, k)
+			if k == "Text" then return cur
+			elseif k == "Visible" then return row.Visible end
+		end,
+		__newindex = function(_, k, v)
+			if k == "Text" then
+				v = tostring(v)
+				if v ~= cur then
+					cur = v
+					ts.Subtitle = esc(v == "" and "-" or v)
+				end
+			end
+		end,
+	}), ts
+end
+
+function UI.col(hex, text)
+	return string.format('<font color="%s">%s</font>', hex, esc(text))
+end
+
+-- ---------- แท็บ ----------
+local TAB = {}
+do
+local secAuto = window:Section({ Title = "Automation", Disclosure = false })
+local secEvent = window:Section({ Title = "Event & Items", Disclosure = false })
+local secSys = window:Section({ Title = "System", Disclosure = false })
+
+local SYM = cascade.Symbols
+TAB.Dungeon = secAuto:Tab({ Selected = true, Title = "Dungeon", Icon = SYM.flame })
+TAB.Lab = secAuto:Tab({ Title = "Lab & Upgrade", Icon = SYM.flask })
+TAB.Shop = secAuto:Tab({ Title = "Shop", Icon = SYM.cart })
+TAB.Aura = secAuto:Tab({ Title = "Aura", Icon = SYM.sparkles })
+TAB.Event = secEvent:Tab({ Title = "Event (XMAS)", Icon = SYM.gift })
+TAB.Items = secEvent:Tab({ Title = "Items & Potions", Icon = SYM.bagFill })
+TAB.Settings = secSys:Tab({ Title = "Settings", Icon = SYM.gear })
 end
 
 local P = {}
-P.Dungeon = UI.makePage("Dungeon")
-P.Lab = UI.makePage("Lab")
-P.Shop = UI.makePage("Shop")
-P.Aura = UI.makePage("Aura")
-P.Event = UI.makePage("Event")
-P.Items = UI.makePage("Items")
-P.Settings = UI.makePage("Settings")
-UI.makeNav("Dungeon", "Dungeon")
-UI.makeNav("Lab", "Lab & Upgrade")
-UI.makeNav("Shop", "Shop")
-UI.makeNav("Aura", "Aura")
-UI.makeNav("Event", "Event (XMAS)")
-UI.makeNav("Items", "Items & Potions")
-UI.makeNav("Settings", "Settings")
+P.Items = UI.pageProxy(TAB.Items)
+P.Event = UI.pageProxy(TAB.Event)
+local qFrame = UI.pageProxy(TAB.Lab) -- ลูป Lab ใช้เช็กว่าหน้านี้เปิดอยู่ไหม
+local dFrame = UI.pageProxy(TAB.Aura) -- ลูป Aura ใช้เช็กว่าหน้านี้เปิดอยู่ไหม
 
--- ---------- แถว item (จัดระเบียบใหม่ คลีนและอ่านง่าย) ----------
+function UI.section(tab, title, sub)
+	return tab:PageSection({ Title = title, Subtitle = sub }):Form()
+end
+
+-- ---------- แถว item ----------
 local itemRowRefreshers = {}
-local STATE_TXT = {
+UI.STATE_TXT = {
 	["wait-rune"] = "รอสุ่ม Rune",
 	active = "บัฟกำลังทำงาน",
 	empty = "ของหมด",
@@ -1524,128 +1522,38 @@ local function refreshAllItemRows()
 	for _, f in ipairs(itemRowRefreshers) do pcall(f) end
 end
 
-local function buildItemRow(parent, it, compact)
+local function buildItemRow(form, it, compact)
 	local cfg = ItemCfg[it.id]
-	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, 0, 0, compact and 46 or 66)
-	row.BackgroundColor3 = C.CARD2
-	row.BorderSizePixel = 0
-	row.LayoutOrder = UI.nextOrder(parent)
-	row.Parent = parent
-	UI.styleCornerStroke(row, 9, C.STROKE)
-
-	local iconSize = compact and 32 or 44
-	local icon = Instance.new("ImageLabel")
-	icon.Size = UDim2.fromOffset(iconSize, iconSize)
-	icon.Position = UDim2.fromOffset(8, compact and 7 or 11)
-	icon.BackgroundColor3 = C.BG
-	icon.BorderSizePixel = 0
-	icon.Image = it.image
-	icon.ScaleType = Enum.ScaleType.Fit
-	icon.Parent = row
-	UI.styleCornerStroke(icon, 8, C.STROKE)
-	local textX = iconSize + 18
-
-	local nameLbl = Instance.new("TextLabel")
-	nameLbl.Size = UDim2.new(1, -(textX + (compact and 138 or 66)), 0, 16)
-	nameLbl.Position = UDim2.fromOffset(textX, compact and 6 or 7)
-	nameLbl.BackgroundTransparency = 1
-	nameLbl.Text = it.name
-	nameLbl.TextColor3 = C.TEXT
-	nameLbl.Font = Enum.Font.GothamBold
-	nameLbl.TextSize = 12
-	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
-	nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
-	nameLbl.Parent = row
-
-	local amtBadge = Instance.new("TextLabel")
-	amtBadge.Size = UDim2.fromOffset(50, 16)
-	amtBadge.Position = UDim2.new(1, compact and -138 or -58, 0, compact and 6 or 7)
-	amtBadge.BackgroundColor3 = C.BG
-	amtBadge.TextColor3 = C.MUTED
-	amtBadge.Font = Enum.Font.GothamBold
-	amtBadge.TextSize = 10
-	amtBadge.BorderSizePixel = 0
-	amtBadge.Parent = row
-	UI.styleCornerStroke(amtBadge, 5, C.STROKE)
-
-	local subLbl = Instance.new("TextLabel")
-	subLbl.Size = UDim2.new(1, -(textX + (compact and 88 or 10)), 0, 14)
-	subLbl.Position = UDim2.fromOffset(textX, compact and 24 or 23)
-	subLbl.BackgroundTransparency = 1
-	subLbl.Text = ""
-	subLbl.TextColor3 = C.MUTED
-	subLbl.Font = Enum.Font.Gotham
-	subLbl.TextSize = 10
-	subLbl.TextXAlignment = Enum.TextXAlignment.Left
-	subLbl.TextTruncate = Enum.TextTruncate.AtEnd
-	subLbl.Parent = row
-
-	local useBtn, craftBtn, modeBtn, durBox
-	if compact then
-		useBtn = UI.makeBtn(row, "Use: OFF", UDim2.fromOffset(76, 26), UDim2.new(1, -84, 0, 10), C.OFF, 10)
-	else
-		local ctr = Instance.new("Frame")
-		ctr.Size = UDim2.new(1, -(textX + 8), 0, 22)
-		ctr.Position = UDim2.fromOffset(textX, 39)
-		ctr.BackgroundTransparency = 1
-		ctr.Parent = row
-		local cl = Instance.new("UIListLayout")
-		cl.FillDirection = Enum.FillDirection.Horizontal
-		cl.Padding = UDim.new(0, 5)
-		cl.SortOrder = Enum.SortOrder.LayoutOrder
-		cl.Parent = ctr
-
-		useBtn = UI.makeBtn(ctr, "Use: OFF", UDim2.fromOffset(66, 22), nil, C.OFF, 10)
-		modeBtn = UI.makeBtn(ctr, "Always", UDim2.fromOffset(78, 22), nil, C.OFF, 10)
-		durBox = UI.makeInput(ctr, UDim2.fromOffset(58, 22), (cfg.fallbackSec or 0) > 0 and tostring(cfg.fallbackSec) or "", tostring(it.defaultDur) .. "s")
-	end
-
-	local function refresh()
-		local owned = getLabItemCount(it.id)
-		local rt = itemRuntime[it.id]
-		local rem = getItemRemainingSec(it)
-		amtBadge.Text = "x" .. Utils.short(owned)
-		amtBadge.TextColor3 = owned > 0 and Color3.fromRGB(130, 240, 175) or C.MUTED
-
-		useBtn.Text = cfg.use and "Use: ON" or "Use: OFF"
-		useBtn.BackgroundColor3 = cfg.use and C.ON or C.OFF
-		if craftBtn then
-			craftBtn.Text = cfg.craft and "Craft: ON" or "Craft: OFF"
-			craftBtn.BackgroundColor3 = cfg.craft and C.PURPLE or C.OFF
-		end
-		if modeBtn then
-			modeBtn.Text = cfg.mode == "rune" and "Mode: Rune" or "Always"
-			modeBtn.BackgroundColor3 = cfg.mode == "rune" and C.ORANGE or C.OFF
-		end
-
-		if rem > 0 then
-			subLbl.Text = rem == math.huge and "บัฟทำงานอยู่" or string.format("บัฟทำงานอยู่ • เหลือ ~%s", rem >= 3600 and (math.floor(rem / 3600) .. "h") or (rem >= 60 and (math.floor(rem / 60) .. "m") or (rem .. "s")))
-			subLbl.TextColor3 = Color3.fromRGB(130, 235, 180)
-		else
-			subLbl.Text = rt.blocked or rt.msg or STATE_TXT[rt.state or ""] or "พร้อมใช้งาน"
-			subLbl.TextColor3 = C.MUTED
-		end
-	end
-
-	useBtn.MouseButton1Click:Connect(function()
-		cfg.use = not cfg.use
-		if cfg.use then resetItemRuntime(it) end
-		refreshAllItemRows()
+	local row = form:Row({ SearchIndex = it.name })
+	local left = row:Left()
+	pcall(function()
+		local holder = UI.inst(left.__container) or UI.inst(left)
+		local ico = Instance.new("ImageLabel")
+		ico.Size = UDim2.fromOffset(34, 34)
+		ico.BackgroundTransparency = 1
+		ico.ScaleType = Enum.ScaleType.Fit
+		ico.Image = it.image or ""
+		ico.LayoutOrder = -1
+		ico.Parent = holder
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 7)
+		corner.Parent = ico
 	end)
-	if craftBtn then
-		craftBtn.MouseButton1Click:Connect(function()
-			cfg.craft = not cfg.craft
-			refreshAllItemRows()
-		end)
-	end
-	if modeBtn then
-		modeBtn.MouseButton1Click:Connect(function()
-			cfg.mode = cfg.mode == "rune" and "always" or "rune"
-			refreshAllItemRows()
-		end)
-	end
-	if durBox then
+	local ts = left:TitleStack({ Title = esc(it.name), Subtitle = " " })
+	local right = row:Right()
+
+	local modePop, durBox
+	if not compact then
+		modePop = right:PopUpButton({
+			Options = { "Always", "Rune only" },
+			Value = cfg.mode == "rune" and 2 or 1,
+			ValueChanged = function(_, v)
+				if UI.mute then return end
+				cfg.mode = (v == 2) and "rune" or "always"
+				refreshAllItemRows()
+			end,
+		})
+		durBox = UI.proxyInput(right, (cfg.fallbackSec or 0) > 0 and tostring(cfg.fallbackSec) or "", tostring(it.defaultDur) .. "s", 56)
 		durBox.FocusLost:Connect(function()
 			local n = tonumber(durBox.Text)
 			if n and n > 0 then
@@ -1657,94 +1565,87 @@ local function buildItemRow(parent, it, compact)
 			end
 		end)
 	end
+	local useBtn = UI.proxyToggle(right, nil, row)
+
+	local lastSub = ""
+	local function refresh()
+		local owned = getLabItemCount(it.id)
+		local rt = itemRuntime[it.id]
+		local rem = getItemRemainingSec(it)
+		useBtn.Text = cfg.use and "Use: ON" or "Use: OFF"
+		if modePop then
+			local want = cfg.mode == "rune" and 2 or 1
+			if modePop.Value ~= want then UI.silent(function() modePop.Value = want end) end
+		end
+		local status
+		if rem > 0 then
+			local t = rem == math.huge and "บัฟทำงานอยู่" or string.format("บัฟทำงานอยู่ • เหลือ ~%s", rem >= 3600 and (math.floor(rem / 3600) .. "h") or (rem >= 60 and (math.floor(rem / 60) .. "m") or (rem .. "s")))
+			status = UI.col("#82EBB4", t)
+		else
+			status = esc(rt.blocked or rt.msg or UI.STATE_TXT[rt.state or ""] or "พร้อมใช้งาน")
+		end
+		local sub = string.format("%s  •  %s", UI.col(owned > 0 and "#82F0AF" or "#A0A0A5", "x" .. Utils.short(owned)), status)
+		if sub ~= lastSub then
+			lastSub = sub
+			ts.Subtitle = sub
+		end
+	end
+
+	useBtn.MouseButton1Click:Connect(function()
+		cfg.use = not cfg.use
+		if cfg.use then resetItemRuntime(it) end
+		refreshAllItemRows()
+	end)
 
 	table.insert(itemRowRefreshers, refresh)
 	refresh()
-	return row, string.lower(it.name)
+	return row
 end
-
 
 -- ==========================================
 -- หน้า Dungeon
 -- ==========================================
 local prioBanner, tpBtn, joinBtn, prevBtn, selLbl, nextBtn, smartDunBtn, dmgCheckBtn, thornBtn, info1, info2
 do
-prioBanner = Instance.new("TextLabel")
-prioBanner.Size = UDim2.new(1, 0, 0, 28)
-prioBanner.BackgroundColor3 = C.CARD2
-prioBanner.Text = "Status: Idle (All OFF)"
-prioBanner.TextColor3 = Color3.fromRGB(255, 220, 125)
-prioBanner.Font = Enum.Font.GothamBold
-prioBanner.TextSize = 11
-prioBanner.BorderSizePixel = 0
-prioBanner.LayoutOrder = UI.nextOrder(P.Dungeon)
-prioBanner.Parent = P.Dungeon
-UI.styleCornerStroke(prioBanner, 8, C.STROKE)
+	local f = UI.section(TAB.Dungeon, "Status", "สถานะการทำงานตอนนี้")
+	prioBanner = UI.info(f, "Priority", "Status: Idle (All OFF)")
+	info1 = UI.info(f, "Dungeon", "Waiting...")
+	info2 = UI.info(f, "Action", "-")
 
-local dunCard = UI.makeCard(P.Dungeon, "DUNGEON")
-local dr1 = UI.makeRow(dunCard, 30)
-tpBtn, joinBtn = UI.rowBtns(dr1, { { "Auto Clear: OFF", C.OFF }, { "Auto Join: OFF", C.OFF } }, 11)
-local dr2 = UI.makeRow(dunCard, 30)
-prevBtn = UI.makeBtn(dr2, "<", UDim2.fromOffset(32, 30), nil, C.CARD2, 13)
-selLbl = Instance.new("TextLabel")
-selLbl.Size = UDim2.new(1, -(32 + 32 + 78 + 18), 1, 0)
-selLbl.BackgroundColor3 = C.CARD2
-selLbl.TextColor3 = Color3.fromRGB(255, 225, 130)
-selLbl.Font = Enum.Font.GothamBold
-selLbl.TextSize = 11
-selLbl.TextTruncate = Enum.TextTruncate.AtEnd
-selLbl.BorderSizePixel = 0
-selLbl.LayoutOrder = UI.nextOrder(dr2)
-selLbl.Parent = dr2
-UI.styleCornerStroke(selLbl, 7, C.STROKE)
-nextBtn = UI.makeBtn(dr2, ">", UDim2.fromOffset(32, 30), nil, C.CARD2, 13)
-smartDunBtn = UI.makeBtn(dr2, "Smart: OFF", UDim2.fromOffset(78, 30), nil, C.OFF, 10)
-dmgCheckBtn = UI.makeBtn(dunCard, "Auto Leave If Weak (DMG < 25% MaxHP): OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
-thornBtn = UI.makeBtn(dunCard, "All Done -> Auto Thorn Rune: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
-
-local statCard = UI.makeCard(P.Dungeon, "STATUS")
-info1 = UI.makeInfoLbl(statCard, "Dungeon: Waiting...", C.TEXT)
-info2 = UI.makeInfoLbl(statCard, "-", C.MUTED)
+	local d = UI.section(TAB.Dungeon, "Dungeon", "ตีดันเจี้ยนและเข้าอัตโนมัติ")
+	tpBtn = UI.toggleRow(d, "Auto Clear: OFF", "วาร์ปไปตีมอนสเตอร์ในดันเจี้ยน")
+	joinBtn = UI.toggleRow(d, "Auto Join: OFF", "เข้าดันเจี้ยนที่เลือกเองเมื่ออยู่ข้างนอก")
+	local selRow, selTs = UI.row(d, "Selected Dungeon", "-")
+	local selRight = selRow:Right()
+	prevBtn = UI.proxyButton(selRight, "<")
+	nextBtn = UI.proxyButton(selRight, ">")
+	selLbl = setmetatable({}, {
+		__newindex = function(_, k, v)
+			if k == "Text" then selTs.Subtitle = esc(v) end
+		end,
+	})
+	smartDunBtn = UI.toggleRow(d, "Smart: OFF", "เลือกดันเจี้ยน/ความยากที่เหมาะสมให้อัตโนมัติ")
+	dmgCheckBtn = UI.toggleRow(d, "Auto Leave If Weak (DMG < 25% MaxHP): OFF", "ออกจากดันเจี้ยนเมื่อดาเมจไม่พอ")
+	thornBtn = UI.toggleRow(d, "All Done -> Auto Thorn Rune: OFF", "ทุกอย่างเต็มแล้วไปสุ่ม Thorn Rune ต่อ")
 end
 
 -- ==========================================
 -- หน้า Lab & Upgrade
 -- ==========================================
-local labBtn, craftBtn, dunUpgBtn, upgInfo, qModeBtn, qClearBtn, qScroll, labInfo, qFrame
+local labBtn, craftBtn, dunUpgBtn, upgInfo, qModeBtn, qClearBtn, qForm
 do
-local labCard = UI.makeCard(P.Lab, "CRIMSON LAB & UPGRADES")
-local lr = UI.makeRow(labCard, 30)
-labBtn, craftBtn, dunUpgBtn = UI.rowBtns(lr, { { "Lab: OFF", C.OFF }, { "Craft: OFF", C.OFF }, { "Dun Upg: OFF", C.OFF } }, 11)
-upgInfo = UI.makeInfoLbl(labCard, "Dun Upg: Idle", Color3.fromRGB(255, 185, 110))
+	local f = UI.section(TAB.Lab, "Crimson Lab & Upgrades", "วิจัย คราฟ และอัปเกรดอัตโนมัติ")
+	labBtn = UI.toggleRow(f, "Lab: OFF", "อัปงานวิจัยตามลำดับความสำคัญ")
+	craftBtn = UI.toggleRow(f, "Craft: OFF", "คราฟวัตถุดิบที่ขาดให้เอง")
+	dunUpgBtn = UI.toggleRow(f, "Dun Upg: OFF", "อัปเกรดดันเจี้ยนด้วยเหรียญ")
+	upgInfo = UI.info(f, "Upgrade", "Dun Upg: Idle")
 
-local queueCard = UI.makeCard(P.Lab, "LAB QUEUE (คลิกเลือกตามลำดับ 1, 2, 3...)")
-local qr = UI.makeRow(queueCard, 28)
-qModeBtn, qClearBtn = UI.rowBtns(qr, { { "After Queue: อัปสายที่เหลือต่อ", C.BLUE, 3 }, { "ล้างคิว", C.RED, 1 } }, 10)
+	local q = UI.section(TAB.Lab, "Lab Queue", "เปิดสวิตช์งานวิจัยที่ต้องการตามลำดับ 1, 2, 3...")
+	qModeBtn = UI.modeRow(q, "After Queue", "อัปสายที่เหลือต่อ", "หยุด & ไป Prio 2")
+	qModeBtn:Set(false)
+	qClearBtn = UI.buttonRow(q, "Queue", "ล้างรายการที่เลือกทั้งหมด", "ล้างคิว", "Destructive")
 
-qScroll = Instance.new("ScrollingFrame")
-qScroll.Size = UDim2.new(1, 0, 0, 200)
-qScroll.BackgroundColor3 = C.BG
-qScroll.BorderSizePixel = 0
-qScroll.ScrollBarThickness = 4
-qScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-qScroll.CanvasSize = UDim2.new()
-qScroll.LayoutOrder = UI.nextOrder(queueCard)
-qScroll.Parent = queueCard
-UI.styleCornerStroke(qScroll, 8, C.STROKE)
-local qLayout = Instance.new("UIListLayout")
-qLayout.Padding = UDim.new(0, 4)
-qLayout.SortOrder = Enum.SortOrder.LayoutOrder
-qLayout.Parent = qScroll
-local qPad = Instance.new("UIPadding")
-qPad.PaddingTop, qPad.PaddingBottom = UDim.new(0, 5), UDim.new(0, 5)
-qPad.PaddingLeft, qPad.PaddingRight = UDim.new(0, 5), UDim.new(0, 5)
-qPad.Parent = qScroll
-
-labInfo = Instance.new("TextLabel") -- เก็บไว้เพื่อความเข้ากันได้ (ไม่แสดง)
-labInfo.Visible = false
-labInfo.Parent = P.Lab
-
-qFrame = P.Lab -- ลูป Lab ใช้ .Visible เช็กว่าหน้านี้เปิดอยู่ไหม
+	qForm = UI.section(TAB.Lab, "Researches", "รายการงานวิจัยที่ยังอัปไม่ครบ")
 end
 
 -- ==========================================
@@ -1752,257 +1653,361 @@ end
 -- ==========================================
 local merchantBtns, modeBtn, shopInfo
 do
-local shopCard = UI.makeCard(P.Shop, "MERCHANTS (ตรวจเงิน/ของขวัญก่อนซื้อ)")
-local allMerchantNames = {}
-for _, id in ipairs(TRAVELING_MERCHANTS) do table.insert(allMerchantNames, id) end
-for _, id in ipairs(NORMAL_MERCHANTS) do table.insert(allMerchantNames, id) end
+	local f = UI.section(TAB.Shop, "Merchants", "ตรวจเงิน/ของขวัญก่อนซื้อ เปิดเฉพาะพ่อค้าที่ต้องการ")
+	local allMerchantNames = {}
+	for _, id in ipairs(TRAVELING_MERCHANTS) do table.insert(allMerchantNames, id) end
+	for _, id in ipairs(NORMAL_MERCHANTS) do table.insert(allMerchantNames, id) end
 
-local mHolder = Instance.new("Frame")
-mHolder.Size = UDim2.new(1, 0, 0, 0)
-mHolder.AutomaticSize = Enum.AutomaticSize.Y
-mHolder.BackgroundTransparency = 1
-mHolder.LayoutOrder = UI.nextOrder(shopCard)
-mHolder.Parent = shopCard
-local mGrid = Instance.new("UIGridLayout")
-mGrid.CellSize = UDim2.new(1 / 3, -6, 0, 28)
-mGrid.CellPadding = UDim2.fromOffset(6, 6)
-mGrid.SortOrder = Enum.SortOrder.LayoutOrder
-mGrid.Parent = mHolder
+	merchantBtns = {}
+	for _, mId in ipairs(allMerchantNames) do
+		local mBtn = UI.toggleRow(f, mId .. ": OFF", nil, { "cart", UI.COL.orange })
+		merchantBtns[mId] = mBtn
+		mBtn.MouseButton1Click:Connect(function()
+			local newState = not (getgenv().AutoBuyMerchants[mId] == true)
+			getgenv().AutoBuyMerchants[mId] = newState
+			mBtn.Text = mId .. (newState and ": ON" or ": OFF")
+		end)
+	end
 
-merchantBtns = {}
-for _, mId in ipairs(allMerchantNames) do
-	local mBtn = UI.makeBtn(mHolder, mId .. ": OFF", UDim2.new(), nil, C.OFF, 10)
-	merchantBtns[mId] = mBtn
-	mBtn.MouseButton1Click:Connect(function()
-		local newState = not (getgenv().AutoBuyMerchants[mId] == true)
-		getgenv().AutoBuyMerchants[mId] = newState
-		mBtn.Text = mId .. (newState and ": ON" or ": OFF")
-		mBtn.BackgroundColor3 = newState and C.ON or C.OFF
-	end)
-end
-
-modeBtn = UI.makeBtn(shopCard, "Traveling Mode: Buy All In Stock", UDim2.new(1, 0, 0, 30), nil, C.BLUE, 11)
-shopInfo = UI.makeInfoLbl(shopCard, "Shop: Idle (Bought: 0)", Color3.fromRGB(255, 215, 130))
+	local o = UI.section(TAB.Shop, "Options")
+	modeBtn = UI.modeRow(o, "Traveling Mode", "Buy All In Stock", "Only Unowned")
+	modeBtn:Set(false)
+	shopInfo = UI.info(o, "Shop", "Idle (Bought: 0)")
 end
 
 -- ==========================================
 -- หน้า Aura
 -- ==========================================
-local auraRollBtn, dSelectAllBtn, dClearBtn, auraInfo, dScroll, dFrame, refreshAuraDiceList
+local auraRollBtn, dSelectAllBtn, dClearBtn, auraInfo, refreshAuraDiceList
 do
-local auraCard = UI.makeCard(P.Aura, "AURA ROLL (เลือก Dice ที่จะใช้สุ่ม)")
-local ar = UI.makeRow(auraCard, 30)
-auraRollBtn, dSelectAllBtn, dClearBtn = UI.rowBtns(ar, { { "Aura Roll: OFF", C.OFF, 3 }, { "เลือกทั้งหมด", C.ON, 2 }, { "ล้างที่เลือก", C.RED, 2 } }, 11)
-auraInfo = UI.makeInfoLbl(auraCard, "Aura: OFF", Color3.fromRGB(195, 165, 255))
+	local f = UI.section(TAB.Aura, "Aura Roll", "เลือก Dice ที่จะใช้สุ่ม")
+	auraRollBtn = UI.toggleRow(f, "Aura Roll: OFF", "สุ่มออร่าอัตโนมัติด้วย Dice ที่เลือก")
+	auraInfo = UI.info(f, "Aura", "OFF")
+	local selRow = UI.row(f, "Dice Selection", "เลือกทั้งหมด หรือล้างที่เลือก")
+	dSelectAllBtn = UI.proxyButton(selRow:Right(), "เลือกทั้งหมด", "Primary")
+	dClearBtn = UI.proxyButton(selRow:Right(), "ล้างที่เลือก", "Destructive")
 
-dScroll = Instance.new("ScrollingFrame")
-dScroll.Size = UDim2.new(1, 0, 0, 230)
-dScroll.BackgroundColor3 = C.BG
-dScroll.BorderSizePixel = 0
-dScroll.ScrollBarThickness = 4
-dScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-dScroll.CanvasSize = UDim2.new()
-dScroll.LayoutOrder = UI.nextOrder(auraCard)
-dScroll.Parent = auraCard
-UI.styleCornerStroke(dScroll, 8, C.STROKE)
-local dLayout = Instance.new("UIListLayout")
-dLayout.Padding = UDim.new(0, 4)
-dLayout.SortOrder = Enum.SortOrder.LayoutOrder
-dLayout.Parent = dScroll
-local dPad = Instance.new("UIPadding")
-dPad.PaddingTop, dPad.PaddingBottom = UDim.new(0, 5), UDim.new(0, 5)
-dPad.PaddingLeft, dPad.PaddingRight = UDim.new(0, 5), UDim.new(0, 5)
-dPad.Parent = dScroll
-
-dFrame = P.Aura -- ลูป Aura ใช้ .Visible เช็กว่าหน้านี้เปิดอยู่ไหม
-
--- แถวถูกสร้างครั้งเดียวแล้วอัปเดตค่าในที่เดิม (ไม่ลบ/สร้างใหม่ ทำให้คลิกไม่หลุด)
-local diceRows = {}
-function refreshAuraDiceList()
-	for i, dInfo in ipairs(diceList) do
-		local r = diceRows[dInfo.key]
-		if not r then
-			local rowFrame = Instance.new("Frame")
-			rowFrame.Size = UDim2.new(1, 0, 0, 32)
-			rowFrame.BackgroundColor3 = C.OFF
-			rowFrame.BorderSizePixel = 0
-			rowFrame.LayoutOrder = i
-			rowFrame.Parent = dScroll
-			UI.styleCornerStroke(rowFrame, 7, C.STROKE)
-			local ico = Instance.new("ImageLabel")
-			ico.Size = UDim2.fromOffset(24, 24)
-			ico.Position = UDim2.fromOffset(6, 4)
-			ico.BackgroundTransparency = 1
-			ico.ScaleType = Enum.ScaleType.Fit
-			pcall(function()
-				local data = Items:get(dInfo.item)
-				if data and type(data.image) == "string" then ico.Image = data.image end
-			end)
-			ico.Parent = rowFrame
-			local btn = Instance.new("TextButton")
-			btn.Size = UDim2.fromScale(1, 1)
-			btn.BackgroundTransparency = 1
-			btn.Text = ""
-			btn.TextColor3 = C.TEXT
-			btn.Font = Enum.Font.GothamBold
-			btn.TextSize = 11
-			btn.TextXAlignment = Enum.TextXAlignment.Left
-			btn.TextTruncate = Enum.TextTruncate.AtEnd
-			btn.AutoButtonColor = false
-			btn.Parent = rowFrame
-			local bp = Instance.new("UIPadding")
-			bp.PaddingLeft = UDim.new(0, 38)
-			bp.Parent = btn
-			btn.MouseButton1Click:Connect(function()
-				getgenv().SelectedAuraDices[dInfo.key] = not (getgenv().SelectedAuraDices[dInfo.key] == true)
-				refreshAuraDiceList()
-			end)
-			r = { frame = rowFrame, btn = btn }
-			diceRows[dInfo.key] = r
+	local dForm = UI.section(TAB.Aura, "Dice", "เปิดสวิตช์ Dice ที่ต้องการใช้")
+	-- แถวถูกสร้างครั้งเดียวแล้วอัปเดตค่าในที่เดิม (ไม่ลบ/สร้างใหม่)
+	local diceRows = {}
+	function refreshAuraDiceList()
+		for i, dInfo in ipairs(diceList) do
+			local r = diceRows[dInfo.key]
+			if not r then
+				UI.silent(function()
+				local row = dForm:Row({ SearchIndex = dInfo.name })
+				local left = row:Left()
+				pcall(function()
+					local data = Items:get(dInfo.item)
+					if data and type(data.image) == "string" then
+						local ico = Instance.new("ImageLabel")
+						ico.Size = UDim2.fromOffset(30, 30)
+						ico.BackgroundTransparency = 1
+						ico.ScaleType = Enum.ScaleType.Fit
+						ico.Image = data.image
+						ico.LayoutOrder = -1
+						ico.Parent = UI.inst(left.__container) or UI.inst(left)
+					end
+				end)
+				local ts = left:TitleStack({ Title = esc(dInfo.name), Subtitle = " " })
+				local key = dInfo.key
+				local comp = row:Right():Toggle({
+					Value = false,
+					ValueChanged = function(_, v)
+						if UI.mute then return end
+						getgenv().SelectedAuraDices[key] = v == true
+						refreshAuraDiceList()
+					end,
+				})
+				row.LayoutOrder = i
+				r = { ts = ts, comp = comp }
+				diceRows[dInfo.key] = r
+				end)
+			end
+			if not r then continue end
+			local selected = getgenv().SelectedAuraDices[dInfo.key] == true
+			local sub = "x" .. Utils.short(getLabItemCount(dInfo.item))
+			if r.sub ~= sub then
+				r.sub = sub
+				r.ts.Subtitle = esc(sub)
+			end
+			if r.comp.Value ~= selected then UI.silent(function() r.comp.Value = selected end) end
 		end
-		local selected = getgenv().SelectedAuraDices[dInfo.key] == true
-		r.frame.BackgroundColor3 = selected and C.ON or C.OFF
-		r.btn.Text = string.format("%s%s (x%s)", selected and "[ON] " or "[OFF] ", dInfo.name, Utils.short(getLabItemCount(dInfo.item)))
 	end
-end
-refreshAuraDiceList()
+	refreshAuraDiceList()
 end
 
 -- ==========================================
 -- หน้า Event (XMAS)
 -- ==========================================
-local dropBtn
-local xmasToggleBtn, snowBtn, santaBtn, noRuneBtn, minInput, roundInput, xmasStatusLbl, evUseInfo
+local dropBtn, xmasToggleBtn, runePop, minInput, roundInput, xmasStatusLbl, evUseInfo
 do
-local xmasCard = UI.makeCard(P.Event, "XMAS EVENT AUTOMATION")
-xmasToggleBtn = UI.makeBtn(xmasCard, "XMAS Auto: OFF", UDim2.new(1, 0, 0, 34), nil, C.OFF, 12)
-local runeRow = UI.makeRow(xmasCard, 30)
-snowBtn, santaBtn, noRuneBtn = UI.rowBtns(runeRow, { { "Snow Rune", C.OFF }, { "Santa Rune", C.RED }, { "No Rune", C.OFF } }, 11)
+	local f = UI.section(TAB.Event, "XMAS Event", "เก็บของขวัญตามบ้าน + สุ่ม Rune อัตโนมัติ")
+	xmasToggleBtn = UI.toggleRow(f, "XMAS Auto: OFF", "เปิดเพื่อเริ่มลูปเก็บบ้าน/สุ่ม Rune")
+	local runeRow = UI.row(f, "Rune", "เลือก Rune ที่จะยืนสุ่ม")
+	runePop = runeRow:Right():PopUpButton({
+		Options = { "Snow Rune", "Santa Rune", "No Rune" },
+		Value = 2,
+		ValueChanged = function() end, -- handler จริงผูกด้านล่าง
+	})
+	dropBtn = UI.toggleRow(f, "Collect Floor Drops: OFF", "เก็บกล่องที่ตกบนพื้นก่อนไปเก็บบ้าน")
+	minInput = UI.inputRow(f, "Min Presents", "ตัวย่อ K/M/B/T (ไปเก็บบ้านเมื่อ Presents ต่ำกว่านี้)", formatShortNum(getgenv().MinPresentsThreshold), "10M")
+	roundInput = UI.inputRow(f, "Collect Rounds", "จำนวนรอบเก็บบ้านต่อทริป", tostring(getgenv().CollectRoundsPerTrip), "3")
+	xmasStatusLbl = UI.info(f, "Status", "Paused (กด XMAS Auto เพื่อเริ่ม)")
 
-dropBtn = UI.makeBtn(xmasCard, "Collect Floor Drops: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
-
-local minRow = UI.makeRow(xmasCard, 28)
-local minLbl = Instance.new("TextLabel")
-minLbl.Size = UDim2.new(0.6, -3, 1, 0)
-minLbl.BackgroundTransparency = 1
-minLbl.Text = "Min Presents (K/M/B/T):"
-minLbl.TextColor3 = C.TEXT
-minLbl.Font = Enum.Font.GothamBold
-minLbl.TextSize = 11
-minLbl.TextXAlignment = Enum.TextXAlignment.Left
-minLbl.LayoutOrder = UI.nextOrder(minRow)
-minLbl.Parent = minRow
-minInput = UI.makeInput(minRow, UDim2.new(0.4, -3, 1, 0), formatShortNum(getgenv().MinPresentsThreshold), "10M")
-
-local roundRow = UI.makeRow(xmasCard, 28)
-local roundLbl = Instance.new("TextLabel")
-roundLbl.Size = UDim2.new(0.6, -3, 1, 0)
-roundLbl.BackgroundTransparency = 1
-roundLbl.Text = "Collect Rounds:"
-roundLbl.TextColor3 = C.TEXT
-roundLbl.Font = Enum.Font.GothamBold
-roundLbl.TextSize = 11
-roundLbl.TextXAlignment = Enum.TextXAlignment.Left
-roundLbl.LayoutOrder = UI.nextOrder(roundRow)
-roundLbl.Parent = roundRow
-roundInput = UI.makeInput(roundRow, UDim2.new(0.4, -3, 1, 0), tostring(getgenv().CollectRoundsPerTrip), "3")
-
-xmasStatusLbl = Instance.new("TextLabel")
-xmasStatusLbl.Size = UDim2.new(1, 0, 0, 58)
-xmasStatusLbl.BackgroundColor3 = C.CARD2
-xmasStatusLbl.Text = "Status: Paused (กด XMAS Auto เพื่อเริ่ม)"
-xmasStatusLbl.TextColor3 = Color3.fromRGB(190, 235, 255)
-xmasStatusLbl.Font = Enum.Font.Gotham
-xmasStatusLbl.TextSize = 11
-xmasStatusLbl.TextWrapped = true
-xmasStatusLbl.BorderSizePixel = 0
-xmasStatusLbl.LayoutOrder = UI.nextOrder(xmasCard)
-xmasStatusLbl.Parent = xmasCard
-UI.styleCornerStroke(xmasStatusLbl, 8, C.STROKE)
-
-local evItemCard = UI.makeCard(P.Event, "AUTO USE ขณะสุ่ม Rune (ใช้ทีละชิ้น หมดผลค่อยใช้ใหม่)")
-local evHint = UI.makeInfoLbl(evItemCard, "ทำงานเมื่อ XMAS Auto เปิด + ใช้ Snow/Santa + ยืนสุ่ม Rune เท่านั้น", C.MUTED)
-local evCount = 0
-for _, it in ipairs(itemList) do
-	if it.event then
-		evCount += 1
-		buildItemRow(evItemCard, it, true)
+	local e = UI.section(TAB.Event, "Auto Use ขณะสุ่ม Rune", "ใช้ทีละชิ้น หมดผลค่อยใช้ใหม่ — ทำงานเมื่อ XMAS Auto เปิด + ยืนสุ่ม Rune")
+	local evCount = 0
+	for _, it in ipairs(itemList) do
+		if it.event then
+			evCount += 1
+			buildItemRow(e, it, true)
+		end
 	end
-end
-if evCount == 0 then
-	evHint.Text = "ไม่พบ item Marshmallow / Peppermint ในเกม"
-end
-evUseInfo = UI.makeInfoLbl(evItemCard, "", Color3.fromRGB(255, 200, 120))
+	evUseInfo = UI.info(e, "Info", evCount == 0 and "ไม่พบ item Marshmallow / Peppermint ในเกม" or "-")
 end
 
 -- ==========================================
--- หน้า Items & Potions (มีปุ่มกรองหมวดหมู่ + คลีนขึ้น)
+-- หน้า Items & Potions (แยกหมวด + ค้นหาด้วยช่อง Search ของหน้าต่าง)
 -- ==========================================
 local itemActionLbl
 do
-local itemTop = UI.makeCard(P.Items, "ITEMS & POTIONS (เปิด Use = คราฟเองทีละขวดเมื่อหมด)")
-local itemSearch = UI.makeInput(itemTop, UDim2.new(1, 0, 0, 28), "", "ค้นหาชื่อไอเทม...")
-itemSearch.TextColor3 = C.TEXT
+	local top = UI.section(TAB.Items, "Items & Potions", "เปิด Use = คราฟเองทีละขวดเมื่อหมด • ค้นหาได้จากช่องค้นหาบนหน้าต่าง")
+	itemActionLbl = UI.info(top, "Status", "พร้อมทำงาน (ยิง Remote useItem ตรง)")
+	itemUiHooks.status = function(t) itemActionLbl.Text = t end
 
-local filterRow = UI.makeRow(itemTop, 26)
-local fAll, fFruit, fPot, fEvent = UI.rowBtns(filterRow, {
-	{ "All", C.BLUE }, { "Fruits", C.OFF }, { "Potion", C.OFF }, { "Event", C.OFF }
-}, 10)
-itemActionLbl = UI.makeInfoLbl(itemTop, "Items: พร้อมทำงาน (ยิง Remote useItem ตรง)", Color3.fromRGB(255, 200, 120))
-itemUiHooks.status = function(t) itemActionLbl.Text = t end
-
-local itemListHolder = Instance.new("Frame")
-itemListHolder.Size = UDim2.new(1, 0, 0, 0)
-itemListHolder.AutomaticSize = Enum.AutomaticSize.Y
-itemListHolder.BackgroundTransparency = 1
-itemListHolder.LayoutOrder = UI.nextOrder(P.Items)
-itemListHolder.Parent = P.Items
-local ihl = Instance.new("UIListLayout")
-ihl.Padding = UDim.new(0, 6)
-ihl.SortOrder = Enum.SortOrder.LayoutOrder
-ihl.Parent = itemListHolder
-
-local fullRows = {}
-for _, it in ipairs(itemList) do
-	local ok, rowFrame, lname = pcall(buildItemRow, itemListHolder, it, false)
-	if ok then table.insert(fullRows, { frame = rowFrame, lname = lname, it = it }) end
-end
-
-local curFilter = "all"
-local filterBtns = { all = fAll, fruit = fFruit, potion = fPot, event = fEvent }
-local function applyItemFilter()
-	local q = itemSearch.Text:lower()
-	for k, b in pairs(filterBtns) do
-		b.BackgroundColor3 = (k == curFilter) and C.BLUE or C.OFF
+	local groups = {
+		{ key = "event", title = "Event", sub = "ไอเทมอีเวนต์", rows = {} },
+		{ key = "fruit", title = "Fruits", sub = "ผลไม้", rows = {} },
+		{ key = "potion", title = "Potions", sub = "ยา/บัฟ", rows = {} },
+		{ key = "other", title = "Other", sub = "อื่นๆ", rows = {} },
+	}
+	local byKey = {}
+	for _, g in ipairs(groups) do byKey[g.key] = g end
+	for _, it in ipairs(itemList) do
+		local k = it.event and "event" or (it.fruit and "fruit") or (it.potion and "potion") or "other"
+		table.insert(byKey[k].rows, it)
 	end
-	for _, r in ipairs(fullRows) do
-		local matchCat = (curFilter == "all")
-			or (curFilter == "fruit" and r.it.fruit)
-			or (curFilter == "potion" and r.it.potion)
-			or (curFilter == "event" and r.it.event)
-		local matchSearch = (q == "" or r.lname:find(q, 1, true) ~= nil)
-		r.frame.Visible = matchCat and matchSearch
+	for _, g in ipairs(groups) do
+		if #g.rows > 0 then
+			local gf = UI.section(TAB.Items, g.title, g.sub)
+			for _, it in ipairs(g.rows) do
+				pcall(buildItemRow, gf, it, false)
+			end
+		end
 	end
 end
-
-fAll.MouseButton1Click:Connect(function() curFilter = "all"; applyItemFilter() end)
-fFruit.MouseButton1Click:Connect(function() curFilter = "fruit"; applyItemFilter() end)
-fPot.MouseButton1Click:Connect(function() curFilter = "potion"; applyItemFilter() end)
-fEvent.MouseButton1Click:Connect(function() curFilter = "event"; applyItemFilter() end)
-itemSearch:GetPropertyChangedSignal("Text"):Connect(applyItemFilter)
-end
-
 
 -- ==========================================
 -- หน้า Settings
 -- ==========================================
-local afkBtn
+local afkBtn, autoExecBtn, applyAutoExec, cfgLbl
 do
-local setCard = UI.makeCard(P.Settings, "GENERAL")
-afkBtn = UI.makeBtn(setCard, "Anti-AFK & Block Rejoin: OFF", UDim2.new(1, 0, 0, 30), nil, C.OFF, 11)
-UI.makeInfoLbl(setCard, "Config: im_.vox/" .. tostring(LocalPlayer.UserId) .. ".json (+ _items.json)", C.MUTED)
-UI.makeInfoLbl(setCard, "Rarity RNG  •  Made by VOXX", C.MUTED)
+	local f = UI.section(TAB.Settings, "General")
+	afkBtn = UI.toggleRow(f, "Anti-AFK & Block Rejoin: OFF", "กันหลุดจากการ AFK และกันระบบ rejoin")
+	autoExecBtn = UI.toggleRow(f, "Auto Execute: OFF", "โหลดสคริปต์เองทุกครั้งที่เข้าเกม")
+	local autoExecInfo = UI.info(f, "Auto Execute Status", "ปิดอยู่")
+	local copyLoaderBtn = UI.buttonRow(f, "Loader", "ถ้า Auto Execute เขียนไฟล์เองไม่ได้ ให้คัดลอกไปวางในโฟลเดอร์ autoexec", "Copy Loader", "Primary")
+	local copyLineBtn = UI.buttonRow(f, "One-liner", "ข้อความบรรทัดเดียวสำหรับรันสคริปต์ด้วยมือ", "Copy Script Line", "Secondary")
+
+	local a = UI.section(TAB.Settings, "Appearance")
+	local accRow = UI.row(a, "Accent", "สีหลักของหน้าต่าง")
+	local accNames = { "Blue", "Red", "Orange", "Yellow", "Green", "Graphite", "Pink", "Purple" }
+	UI.accentName = "Blue"
+	UI.accentPop = accRow:Right():PopUpButton({
+		Options = accNames,
+		Value = 1,
+		ValueChanged = function(_, v)
+			if UI.mute then return end
+			local name = accNames[v]
+			if name and cascade.Accents[name] then
+				UI.accentName = name
+				pcall(function() app.Accent = cascade.Accents[name] end)
+			end
+		end,
+	})
+	function UI.setAccent(name)
+		local idx = table.find(accNames, name)
+		if not idx or not cascade.Accents[name] then return end
+		UI.accentName = name
+		pcall(function() app.Accent = cascade.Accents[name] end)
+		UI.silent(function() UI.accentPop.Value = idx end)
+	end
+
+	local c = UI.section(TAB.Settings, "Config")
+	cfgLbl = UI.info(c, "Config", "-")
+	UI.info(c, "Path", "im_.vox/" .. tostring(LocalPlayer.UserId) .. ".json (+ _items.json)")
+
+	local ab = UI.section(TAB.Settings, "About")
+	UI.info(ab, "Rarity RNG", "Made by VOXX")
+
+	local AE_FILE = "Rarity_RNG_AutoExec.lua"
+	local AE_NAMES = { "autoexec", "Autoexec", "AutoExec", "autoexecute", "Autoexecute", "AutoExecute", "autorun", "Autorun" }
+	local AE_PREFIX = { "", "./", "../", "../../" }
+	local SCRIPT_URL = "https://raw.githubusercontent.com/LittleSnowX/GH/refs/heads/main/Rarity"
+	local LOADER_SRC = [==[
+--[[
+	Rarity RNG - loader (Made by VOXX)
+	รันหลังย้ายเซิร์ฟ/Teleport/Rejoin (queue_on_teleport) หรือวางใน autoexec ก็ได้
+]]
+local URL = "https://raw.githubusercontent.com/LittleSnowX/GH/refs/heads/main/Rarity"
+local MAX_TRIES = 6
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+local Players = game:GetService("Players")
+local lp = Players.LocalPlayer
+while not lp do
+	task.wait(0.2)
+	lp = Players.LocalPlayer
 end
+
+-- ยังเปิด Auto Execute ใน config อยู่ไหม (ปิดแล้วไม่ต้องรัน)
+local okCfg, cfg = pcall(function()
+	return game:GetService("HttpService"):JSONDecode(readfile("im_.vox/" .. tostring(lp.UserId) .. ".json"))
+end)
+if okCfg and type(cfg) == "table" and cfg.AutoExecEnabled == false then return end
+
+-- กันรันซ้ำภายในเซิร์ฟเวอร์เดียวกัน (แต่ให้รันใหม่เมื่อย้ายเซิร์ฟ)
+local env = getgenv()
+if env.RarityRNG_AutoExec == game.JobId then return end
+env.RarityRNG_AutoExec = game.JobId
+
+local t0 = os.clock()
+while not (lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")) and os.clock() - t0 < 30 do
+	task.wait(0.3)
+end
+task.wait(3)
+
+for attempt = 1, MAX_TRIES do
+	local okGet, src = pcall(function() return game:HttpGet(URL) end)
+	if okGet and type(src) == "string" and #src > 1000 then
+		local fn, compileErr = loadstring(src)
+		if fn then
+			local okRun, runErr = pcall(fn)
+			if not okRun then warn("[Rarity RNG] รันสคริปต์ไม่สำเร็จ: " .. tostring(runErr)) end
+			return
+		end
+		warn("[Rarity RNG] คอมไพล์ไม่ผ่าน: " .. tostring(compileErr))
+		return
+	end
+	task.wait(math.min(10, attempt * 2))
+end
+warn("[Rarity RNG] โหลดสคริปต์จาก GitHub ไม่สำเร็จ")
+]==]
+
+	-- วิธีหลัก (ไม่ต้องใช้โฟลเดอร์): ฝากโค้ดไว้กับ queue_on_teleport ให้รันหลังย้ายเซิร์ฟ/rejoin ทุกครั้ง
+	-- และเก็บ hook OnTeleport ไว้ฝากใหม่ทุกครั้งที่กำลังจะ teleport (เหมือนระบบของค่ายอื่น)
+	function UI.getQueue()
+		return queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+	end
+	function UI.armQueue()
+		local q = UI.getQueue()
+		if type(q) ~= "function" then return false end
+		return (pcall(q, LOADER_SRC))
+	end
+	function UI.setHook(on)
+		if UI.aeConn then
+			pcall(function() UI.aeConn:Disconnect() end)
+			UI.aeConn = nil
+		end
+		if on then
+			UI.aeConn = UI.track(LocalPlayer.OnTeleport:Connect(function(state)
+				if state == Enum.TeleportState.Started or state == Enum.TeleportState.Failed then UI.armQueue() end
+			end))
+		end
+	end
+
+	-- วิธีเสริม: ลองเขียนไฟล์ลงโฟลเดอร์ autoexec จริง (ใช้ได้เฉพาะ executor ที่อนุญาต)
+	function UI.writeAutoexecFile(on)
+		if type(writefile) ~= "function" then return nil end
+		local hasIsFile = type(isfile) == "function"
+		local function exists(path)
+			if not hasIsFile then return false end
+			local ok, has = pcall(isfile, path)
+			return ok and has == true
+		end
+		local found
+		if on then
+			for _, pre in ipairs(AE_PREFIX) do
+				for _, name in ipairs(AE_NAMES) do
+					local dir = pre .. name
+					local okDir, has = pcall(function() return type(isfolder) == "function" and isfolder(dir) end)
+					if okDir and has then
+						local path = dir .. "/" .. AE_FILE
+						if pcall(writefile, path, LOADER_SRC) and exists(path) then return path end
+					end
+				end
+			end
+			for _, pre in ipairs({ "../", "../../" }) do
+				for _, name in ipairs(AE_NAMES) do
+					local path = pre .. name .. "/" .. AE_FILE
+					if pcall(writefile, path, LOADER_SRC) and exists(path) then return path end
+				end
+			end
+			return nil
+		end
+		for _, pre in ipairs(AE_PREFIX) do
+			for _, name in ipairs(AE_NAMES) do
+				local path = pre .. name .. "/" .. AE_FILE
+				if exists(path) then
+					if type(delfile) == "function" then pcall(delfile, path) else pcall(writefile, path, "-- disabled") end
+					found = path
+				end
+			end
+		end
+		return found
+	end
+
+	function applyAutoExec(on)
+		if on then
+			local armed = UI.armQueue()
+			UI.setHook(true)
+			local file = UI.writeAutoexecFile(true)
+			if armed or file then
+				local parts = {}
+				if armed then table.insert(parts, "รันซ้ำอัตโนมัติหลังย้ายเซิร์ฟ/Teleport/Rejoin (queue_on_teleport)") end
+				if file then table.insert(parts, "เขียนไฟล์ autoexec แล้ว: " .. file) end
+				autoExecInfo.Text = "เปิดแล้ว • " .. table.concat(parts, " • ")
+				UI.notify("Auto Execute เปิดแล้ว", table.concat(parts, "\n"))
+				return true
+			end
+			UI.setHook(false)
+			local exName = "?"
+			pcall(function() exName = tostring((identifyexecutor and identifyexecutor()) or "?") end)
+			autoExecInfo.Text = string.format("ใช้ไม่ได้บน executor นี้ (%s): ไม่มี queue_on_teleport และเขียน autoexec ไม่ได้", exName)
+			UI.notify("Auto Execute ใช้ไม่ได้", "executor " .. exName .. " ไม่รองรับ queue_on_teleport — ใช้ปุ่ม Copy Loader แทน")
+			return false
+		end
+		UI.setHook(false)
+		pcall(function()
+			if type(clear_teleport_queue) == "function" then clear_teleport_queue() end
+		end)
+		UI.writeAutoexecFile(false)
+		autoExecInfo.Text = "ปิดแล้ว"
+		return true
+	end
+
+	autoExecBtn.MouseButton1Click:Connect(function()
+		local want = not getgenv().AutoExecEnabled
+		local ok = applyAutoExec(want)
+		getgenv().AutoExecEnabled = want and ok or false
+		autoExecBtn.Text = getgenv().AutoExecEnabled and "Auto Execute: ON" or "Auto Execute: OFF"
+	end)
+
+	local function copyText(btn, text, label)
+		local copied = false
+		if setclipboard then copied = pcall(setclipboard, text) end
+		btn.Text = copied and "Copied!" or "executor ไม่รองรับ clipboard"
+		task.delay(1.5, function() btn.Text = label end)
+	end
+	copyLoaderBtn.MouseButton1Click:Connect(function()
+		copyText(copyLoaderBtn, LOADER_SRC, "Copy Loader")
+	end)
+	copyLineBtn.MouseButton1Click:Connect(function()
+		copyText(copyLineBtn, string.format('loadstring(game:HttpGet("%s"))()', SCRIPT_URL), "Copy Script Line")
+	end)
+end
+
+UI.mute = false -- สร้าง UI เสร็จแล้ว ให้ callback ทำงานตามปกติ
 
 -- ==========================================
 -- Handlers (เหมือนเดิม)
@@ -2017,7 +2022,6 @@ prevBtn.MouseButton1Click:Connect(function()
 	if #dungeonList > 0 then
 		getgenv().SmartDungeonDifficulty = false
 		smartDunBtn.Text = "Smart: OFF"
-		smartDunBtn.BackgroundColor3 = C.OFF
 		selectedIdx = selectedIdx - 1
 		if selectedIdx < 1 then selectedIdx = #dungeonList end
 		updateSelectedLabel()
@@ -2028,7 +2032,6 @@ nextBtn.MouseButton1Click:Connect(function()
 	if #dungeonList > 0 then
 		getgenv().SmartDungeonDifficulty = false
 		smartDunBtn.Text = "Smart: OFF"
-		smartDunBtn.BackgroundColor3 = C.OFF
 		selectedIdx = selectedIdx + 1
 		if selectedIdx > #dungeonList then selectedIdx = 1 end
 		updateSelectedLabel()
@@ -2038,7 +2041,6 @@ end)
 smartDunBtn.MouseButton1Click:Connect(function()
 	getgenv().SmartDungeonDifficulty = not getgenv().SmartDungeonDifficulty
 	smartDunBtn.Text = getgenv().SmartDungeonDifficulty and "Smart: ON" or "Smart: OFF"
-	smartDunBtn.BackgroundColor3 = getgenv().SmartDungeonDifficulty and C.ORANGE or C.OFF
 end)
 
 minInput.FocusLost:Connect(function()
@@ -2061,42 +2063,32 @@ roundInput.FocusLost:Connect(function()
 	end
 end)
 
+local RUNE_BY_IDX = { "Snow", "Santa", "None" }
 local function updateXmasButtons()
 	local rune = getgenv().XmasSelectedRune
 	local isSnow, isSanta = rune == "Snow", rune == "Santa"
-	snowBtn.BackgroundColor3 = isSnow and Color3.fromRGB(55, 145, 220) or C.OFF
-	santaBtn.BackgroundColor3 = isSanta and C.RED or C.OFF
-	noRuneBtn.BackgroundColor3 = (not isSnow and not isSanta) and C.ORANGE or C.OFF
+	local want = isSnow and 1 or (isSanta and 2 or 3)
+	if runePop.Value ~= want then UI.silent(function() runePop.Value = want end) end
 	local runeLabel = (isSnow or isSanta) and rune or "No Rune"
 	xmasToggleBtn.Text = getgenv().AutoXmasLoop and ("XMAS Auto (" .. runeLabel .. "): ON") or "XMAS Auto: OFF"
-	xmasToggleBtn.BackgroundColor3 = getgenv().AutoXmasLoop and C.ON or C.OFF
 end
 updateXmasButtons()
 
-snowBtn.MouseButton1Click:Connect(function()
-	getgenv().XmasSelectedRune = "Snow"
+runePop.ValueChanged = function(_, v)
+	if UI.mute then return end
+	local rune = RUNE_BY_IDX[v] or "None"
+	getgenv().XmasSelectedRune = rune
 	atRune = false
+	if rune == "None" then
+		isCollectingTrip = false
+		roundsDone = 0
+	end
 	updateXmasButtons()
-end)
-
-santaBtn.MouseButton1Click:Connect(function()
-	getgenv().XmasSelectedRune = "Santa"
-	atRune = false
-	updateXmasButtons()
-end)
-
-noRuneBtn.MouseButton1Click:Connect(function()
-	getgenv().XmasSelectedRune = "None"
-	atRune = false
-	isCollectingTrip = false
-	roundsDone = 0
-	updateXmasButtons()
-end)
+end
 
 dropBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoCollectDrops = not getgenv().AutoCollectDrops
 	dropBtn.Text = getgenv().AutoCollectDrops and "Collect Floor Drops: ON" or "Collect Floor Drops: OFF"
-	dropBtn.BackgroundColor3 = getgenv().AutoCollectDrops and C.ON or C.OFF
 end)
 
 xmasToggleBtn.MouseButton1Click:Connect(function()
@@ -2138,36 +2130,63 @@ local function refreshLabQueueList()
 				maxLvl = maxLvl,
 				unlocked = isResearchUnlocked(id, data),
 				rank = getQueueRank(id) or 999,
+				detail = (function()
+					-- ชื่อวิจัยซ้ำกันได้ (เช่น Cash I หลายสาย) จึงโชว์ id + รายละเอียดที่มีในข้อมูลเพื่อแยกแยะ
+					local parts = { tostring(id) }
+					for _, k in ipairs({ "category", "branch", "tree", "type", "stat", "description", "desc" }) do
+						local v = type(data) == "table" and data[k]
+						if type(v) == "string" and v ~= "" and #v <= 48 then table.insert(parts, v) end
+					end
+					return table.concat(parts, " • ")
+				end)(),
 			})
 		end
 	end
 	table.sort(itemsToShow, function(a, b)
 		if a.rank ~= b.rank then return a.rank < b.rank end
 		if a.unlocked ~= b.unlocked then return a.unlocked end
-		return a.name < b.name
+		if a.name ~= b.name then return a.name < b.name end
+		return a.id < b.id
 	end)
 	local seen = {}
 	for i, item in ipairs(itemsToShow) do
-		local btn = qRows[item.id]
-		if not btn then
-			btn = UI.makeBtn(qScroll, "", UDim2.new(1, 0, 0, 26), nil, C.OFF, 10)
-			btn.TextXAlignment = Enum.TextXAlignment.Left
-			local rid = item.id
-			btn.MouseButton1Click:Connect(function()
-				toggleQueueItem(rid)
-				refreshLabQueueList()
+		local r = qRows[item.id]
+		if not r then
+			-- สร้างแถวแบบเงียบ: ไม่งั้น Toggle จะยิง ValueChanged ตอนสร้าง -> วนเรียกตัวเอง (stack overflow)
+			UI.silent(function()
+				local row = qForm:Row({ SearchIndex = item.name .. " " .. item.id })
+				local left = row:Left()
+				pcall(function()
+					left:ImageSurface({ Image = cascade.Symbols.flask, SurfaceColor = UI.COL.pink })
+				end)
+				local ts = left:TitleStack({ Title = UI.esc(item.name), Subtitle = " " })
+				local rid = item.id
+				local comp = row:Right():Toggle({
+					Value = false,
+					ValueChanged = function()
+						if UI.mute then return end
+						toggleQueueItem(rid)
+						refreshLabQueueList()
+					end,
+				})
+				r = { row = row, ts = ts, comp = comp }
+				qRows[item.id] = r
 			end)
-			qRows[item.id] = btn
+			if not r then continue end
 		end
 		seen[item.id] = true
-		btn.Visible = true
-		btn.LayoutOrder = i
-		btn.BackgroundColor3 = item.rank < 999 and Color3.fromRGB(165, 45, 85) or (item.unlocked and C.OFF or Color3.fromRGB(28, 30, 40))
-		btn.TextColor3 = (item.rank >= 999 and not item.unlocked) and C.MUTED or C.TEXT
-		btn.Text = string.format("%s%s (%d/%d)%s", item.rank < 999 and string.format(" [#%d] ", item.rank) or " [ - ] ", item.name, item.curLvl, item.maxLvl, item.unlocked and "" or " (Locked)")
+		if not r.row.Visible then r.row.Visible = true end
+		if r.row.LayoutOrder ~= i then r.row.LayoutOrder = i end
+		local inQueue = item.rank < 999
+		local sub = string.format("%sLv.%d/%d  •  %s%s", inQueue and string.format("คิว #%d  •  ", item.rank) or "", item.curLvl, item.maxLvl, item.detail, item.unlocked and "" or "  •  Locked")
+		if r.sub ~= sub then
+			r.sub = sub
+			r.ts.Subtitle = UI.esc(sub)
+		end
+		if r.comp.Value ~= inQueue then UI.silent(function() r.comp.Value = inQueue end) end
 	end
-	for id, btn in pairs(qRows) do
-		if not seen[id] then btn.Visible = false end
+	for id, r in pairs(qRows) do
+		if not seen[id] and r.row.Visible then r.row.Visible = false end
 	end
 end
 refreshLabQueueList()
@@ -2185,13 +2204,11 @@ end)
 auraRollBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoRollAura = not getgenv().AutoRollAura
 	auraRollBtn.Text = getgenv().AutoRollAura and "Aura Roll: ON" or "Aura Roll: OFF"
-	auraRollBtn.BackgroundColor3 = getgenv().AutoRollAura and C.PURPLE or C.OFF
 end)
 
 qModeBtn.MouseButton1Click:Connect(function()
 	getgenv().LabOnlySelectedQueue = not getgenv().LabOnlySelectedQueue
-	qModeBtn.Text = getgenv().LabOnlySelectedQueue and "After Queue: หยุด & ไป Prio 2" or "After Queue: อัปสายที่เหลือต่อ"
-	qModeBtn.BackgroundColor3 = getgenv().LabOnlySelectedQueue and C.ORANGE or C.BLUE
+	qModeBtn:Set(getgenv().LabOnlySelectedQueue)
 end)
 
 qClearBtn.MouseButton1Click:Connect(function()
@@ -2202,56 +2219,47 @@ end)
 tpBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoDungeonAll = not getgenv().AutoDungeonAll
 	tpBtn.Text = getgenv().AutoDungeonAll and "Auto Clear: ON" or "Auto Clear: OFF"
-	tpBtn.BackgroundColor3 = getgenv().AutoDungeonAll and C.ON or C.OFF
 end)
 
 joinBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoJoinDungeon = not getgenv().AutoJoinDungeon
 	joinBtn.Text = getgenv().AutoJoinDungeon and "Auto Join: ON" or "Auto Join: OFF"
-	joinBtn.BackgroundColor3 = getgenv().AutoJoinDungeon and C.BLUE or C.OFF
 end)
 
 dmgCheckBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoLeaveIfWeak = not getgenv().AutoLeaveIfWeak
 	dmgCheckBtn.Text = getgenv().AutoLeaveIfWeak and "Auto Leave If Weak (DMG < 25% MaxHP): ON" or "Auto Leave If Weak (DMG < 25% MaxHP): OFF"
-	dmgCheckBtn.BackgroundColor3 = getgenv().AutoLeaveIfWeak and C.ORANGE or C.OFF
 end)
 
 modeBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoBuyOnlyUnowned = not getgenv().AutoBuyOnlyUnowned
-	modeBtn.Text = getgenv().AutoBuyOnlyUnowned and "Traveling Mode: Only Unowned" or "Traveling Mode: Buy All In Stock"
-	modeBtn.BackgroundColor3 = getgenv().AutoBuyOnlyUnowned and C.ORANGE or C.BLUE
+	modeBtn:Set(getgenv().AutoBuyOnlyUnowned)
 end)
 
 labBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoCrimsonLab = not getgenv().AutoCrimsonLab
 	labBtn.Text = getgenv().AutoCrimsonLab and "Lab: ON" or "Lab: OFF"
-	labBtn.BackgroundColor3 = getgenv().AutoCrimsonLab and Color3.fromRGB(175, 45, 75) or C.OFF
 end)
 
 craftBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoCraftLabPotions = not getgenv().AutoCraftLabPotions
 	craftBtn.Text = getgenv().AutoCraftLabPotions and "Craft: ON" or "Craft: OFF"
-	craftBtn.BackgroundColor3 = getgenv().AutoCraftLabPotions and C.PURPLE or C.OFF
 end)
 
 dunUpgBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoDungeonUpgrades = not getgenv().AutoDungeonUpgrades
 	dunUpgBtn.Text = getgenv().AutoDungeonUpgrades and "Dun Upg: ON" or "Dun Upg: OFF"
-	dunUpgBtn.BackgroundColor3 = getgenv().AutoDungeonUpgrades and C.ORANGE or C.OFF
 end)
 
 thornBtn.MouseButton1Click:Connect(function()
 	getgenv().AutoThornRuneWhenDone = not getgenv().AutoThornRuneWhenDone
 	thornBtn.Text = getgenv().AutoThornRuneWhenDone and "All Done -> Auto Thorn Rune: ON" or "All Done -> Auto Thorn Rune: OFF"
-	thornBtn.BackgroundColor3 = getgenv().AutoThornRuneWhenDone and C.ON or C.OFF
 end)
 
 afkBtn.MouseButton1Click:Connect(function()
 	getgenv().AntiAFKEnabled = not getgenv().AntiAFKEnabled
 	applyRejoinServiceLock(getgenv().AntiAFKEnabled)
 	afkBtn.Text = getgenv().AntiAFKEnabled and "Anti-AFK & Block Rejoin: ON" or "Anti-AFK & Block Rejoin: OFF"
-	afkBtn.BackgroundColor3 = getgenv().AntiAFKEnabled and C.ON or C.OFF
 end)
 
 -- ---------- ปุ่มวงกลมเปิด/ปิด UI (ลากได้) ----------
@@ -2275,8 +2283,9 @@ iconStroke.Thickness = 2
 iconStroke.Parent = toggleIcon
 
 local function toggleMainUI()
-	frame.Visible = not frame.Visible
-	iconStroke.Color = frame.Visible and C.ACCENT or C.OFF
+	-- ซ่อน/แสดงทันที (ไม่ใช้แอนิเมชันย่อของ Cascade ที่ต้อง tween ทั้งหน้าต่างทำให้กระตุก)
+	window.Visible = not window.Visible
+	iconStroke.Color = window.Visible and C.ACCENT or C.OFF
 end
 
 do
@@ -2308,7 +2317,12 @@ do
 	end))
 end
 
-UI.showPage("Dungeon")
+-- คีย์ลัดย่อ/ขยายหน้าต่าง (คอมพิวเตอร์)
+UI.track(UserInputService.InputEnded:Connect(function(input, processed)
+	if not processed and input.KeyCode == Enum.KeyCode.RightControl then toggleMainUI() end
+end))
+
+refreshAllItemRows()
 refreshAllItemRows()
 
 
@@ -2375,47 +2389,34 @@ local CONFIG_SAVE_INTERVAL = 2
 local cfgSupported = type(writefile) == "function" and type(readfile) == "function"
 	and type(isfile) == "function" and type(isfolder) == "function" and type(makefolder) == "function"
 
-local cfgLbl = Instance.new("TextLabel")
-cfgLbl.Size = UDim2.new(0, 110, 1, 0)
-cfgLbl.Position = UDim2.new(1, -118, 0, 0)
-cfgLbl.BackgroundTransparency = 1
-cfgLbl.Text = ""
-cfgLbl.TextColor3 = C.MUTED
-cfgLbl.Font = Enum.Font.Gotham
-cfgLbl.TextSize = 9
-cfgLbl.TextXAlignment = Enum.TextXAlignment.Right
-cfgLbl.Parent = header
-
 local BOOL_KEYS = {
 	"AutoDungeonAll", "AutoJoinDungeon", "SmartDungeonDifficulty", "AutoLeaveIfWeak",
 	"AutoBuyOnlyUnowned", "AutoCrimsonLab", "AutoCraftLabPotions", "AutoDungeonUpgrades",
-	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop", "AutoCollectDrops",
+	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop", "AutoCollectDrops", "AutoExecEnabled",
 }
 
 -- ซิงก์ข้อความ/สีของปุ่มและช่องกรอกทั้งหมดให้ตรงกับค่าใน getgenv()
 local function refreshAllButtons()
 	local env = getgenv()
-	local function setBtn(btn, label, on, onColor)
+	local function setBtn(btn, label, on)
 		btn.Text = label .. (on and ": ON" or ": OFF")
-		btn.BackgroundColor3 = on and onColor or C.OFF
 	end
-	setBtn(tpBtn, "Auto Clear", env.AutoDungeonAll, C.ON)
-	setBtn(joinBtn, "Auto Join", env.AutoJoinDungeon, C.BLUE)
-	setBtn(smartDunBtn, "Smart", env.SmartDungeonDifficulty, C.ORANGE)
-	setBtn(dmgCheckBtn, "Auto Leave If Weak (DMG < 25% MaxHP)", env.AutoLeaveIfWeak, C.ORANGE)
-	setBtn(labBtn, "Lab", env.AutoCrimsonLab, Color3.fromRGB(175, 45, 75))
-	setBtn(craftBtn, "Craft", env.AutoCraftLabPotions, C.PURPLE)
-	setBtn(dunUpgBtn, "Dun Upg", env.AutoDungeonUpgrades, C.ORANGE)
-	setBtn(thornBtn, "All Done -> Auto Thorn Rune", env.AutoThornRuneWhenDone, C.ON)
-	setBtn(afkBtn, "Anti-AFK & Block Rejoin", env.AntiAFKEnabled, C.ON)
-	setBtn(auraRollBtn, "Aura Roll", env.AutoRollAura, C.PURPLE)
-	setBtn(dropBtn, "Collect Floor Drops", env.AutoCollectDrops, C.ON)
-	modeBtn.Text = env.AutoBuyOnlyUnowned and "Traveling Mode: Only Unowned" or "Traveling Mode: Buy All In Stock"
-	modeBtn.BackgroundColor3 = env.AutoBuyOnlyUnowned and C.ORANGE or C.BLUE
-	qModeBtn.Text = env.LabOnlySelectedQueue and "After Queue: หยุด & ไป Prio 2" or "After Queue: อัปสายที่เหลือต่อ"
-	qModeBtn.BackgroundColor3 = env.LabOnlySelectedQueue and C.ORANGE or C.BLUE
+	setBtn(tpBtn, "Auto Clear", env.AutoDungeonAll)
+	setBtn(joinBtn, "Auto Join", env.AutoJoinDungeon)
+	setBtn(smartDunBtn, "Smart", env.SmartDungeonDifficulty)
+	setBtn(dmgCheckBtn, "Auto Leave If Weak (DMG < 25% MaxHP)", env.AutoLeaveIfWeak)
+	setBtn(labBtn, "Lab", env.AutoCrimsonLab)
+	setBtn(craftBtn, "Craft", env.AutoCraftLabPotions)
+	setBtn(dunUpgBtn, "Dun Upg", env.AutoDungeonUpgrades)
+	setBtn(thornBtn, "All Done -> Auto Thorn Rune", env.AutoThornRuneWhenDone)
+	setBtn(afkBtn, "Anti-AFK & Block Rejoin", env.AntiAFKEnabled)
+	setBtn(auraRollBtn, "Aura Roll", env.AutoRollAura)
+	setBtn(dropBtn, "Collect Floor Drops", env.AutoCollectDrops)
+	setBtn(autoExecBtn, "Auto Execute", env.AutoExecEnabled)
+	modeBtn:Set(env.AutoBuyOnlyUnowned)
+	qModeBtn:Set(env.LabOnlySelectedQueue)
 	for name, btn in pairs(merchantBtns) do
-		setBtn(btn, name, env.AutoBuyMerchants[name] == true, C.ON)
+		setBtn(btn, name, env.AutoBuyMerchants[name] == true)
 	end
 	minInput.Text = formatShortNum(env.MinPresentsThreshold)
 	roundInput.Text = tostring(env.CollectRoundsPerTrip)
@@ -2445,6 +2446,7 @@ local function collectConfig()
 		table.insert(queue, tostring(id))
 	end
 	cfg.LabPriorityQueue = queue
+	cfg.QueueFixed = true -- คิวจากเวอร์ชันที่บัค (2.0.0) จะถูกทิ้งตอนโหลด
 
 	local dicesOn = {}
 	for key, on in pairs(env.SelectedAuraDices) do
@@ -2460,6 +2462,7 @@ local function collectConfig()
 	local dun = getSelectedDungeon()
 	cfg.SelectedDungeonId = dun and tostring(dun.id) or ""
 
+	cfg.UIAccent = UI.accentName
 	local p = toggleIcon.Position
 	cfg.IconPosition = { p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset }
 	return cfg
@@ -2497,10 +2500,14 @@ local function applyConfig(cfg)
 		end
 	end
 
-	if type(cfg.LabPriorityQueue) == "table" then
-		local queue = {}
+	if type(cfg.LabPriorityQueue) == "table" and cfg.QueueFixed == true then
+		local queue, seenQ = {}, {}
 		for _, id in ipairs(cfg.LabPriorityQueue) do
-			table.insert(queue, tostring(id))
+			local key = tostring(id)
+			if not seenQ[key] then
+				seenQ[key] = true
+				table.insert(queue, key)
+			end
 		end
 		env.LabPriorityQueue = queue
 	end
@@ -2534,6 +2541,7 @@ local function applyConfig(cfg)
 		end
 	end
 
+	if type(cfg.UIAccent) == "string" then UI.setAccent(cfg.UIAccent) end
 	applyIconPosition(cfg.IconPosition)
 	atRune = false
 end
@@ -2586,6 +2594,10 @@ local function loadConfig()
 	local okApply = pcall(applyConfig, cfg)
 	pcall(refreshAllButtons)
 	if getgenv().AntiAFKEnabled then applyRejoinServiceLock(true) end
+	if getgenv().AutoExecEnabled and not applyAutoExec(true) then
+		getgenv().AutoExecEnabled = false -- เขียนไฟล์ไม่ได้ ให้สถานะตรงกับความจริง
+		pcall(refreshAllButtons)
+	end
 	cfgLbl.Text = okApply and "Config loaded" or "Loaded (partial)"
 end
 
