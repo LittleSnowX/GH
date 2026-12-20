@@ -1,7 +1,7 @@
 --[[
 	Rarity RNG
 	Made by VOXX
-	Release v2.1.0  (UI: Cascade by cascadeui)
+	Release v2.2.0  (UI: Cascade by cascadeui)
 	Config: im_.vox/<UserId>.json  (+ <UserId>_items.json)
 ]]
 
@@ -45,6 +45,7 @@ getgenv().SelectedAuraDices = getgenv().SelectedAuraDices or {}
 getgenv().AutoXmasLoop = false
 getgenv().AutoCollectDrops = false
 getgenv().AutoExecEnabled = false
+getgenv().AutoReconnect = false
 getgenv().XmasSelectedRune = getgenv().XmasSelectedRune or "Santa"
 getgenv().MinPresentsThreshold = getgenv().MinPresentsThreshold or 10000000
 getgenv().CollectRoundsPerTrip = getgenv().CollectRoundsPerTrip or 3
@@ -1260,6 +1261,7 @@ window = app:Window({
 	Size = UDim2.fromOffset(WIN_W, WIN_H),
 	Draggable = true,
 	CanExit = false,
+	CanMinimize = false, -- ใช้ไอคอนกลม/RightControl ย่อแทน กันเผลอกดแล้วเปิดกลับไม่ได้
 	UIBlur = false, -- เอฟเฟกต์เบลอของ Cascade หนักมาก (ตามหน้าต่างทุกเฟรม) ปิดไว้เพื่อลดอาการแลค
 })
 end
@@ -1282,7 +1284,7 @@ end)
 
 -- ให้โค้ดเดิมใช้ frame.Visible / P.X.Visible ได้ต่อ
 local frame = setmetatable({}, { __index = function(_, k)
-	if k == "Visible" then return window.Visible end
+	if k == "Visible" then return window.Visible and not window.Minimized end
 end })
 function UI.pageProxy(tab)
 	return setmetatable({}, { __index = function(_, k)
@@ -1320,6 +1322,7 @@ UI.ICONS = {
 	["Auto Execute Status"] = { "infoCircleFill", K.gray }, ["Loader"] = { "docOnDoc", K.blue }, ["One-liner"] = { "link", K.teal },
 	["Accent"] = { "paintpalette", K.pink }, ["Config"] = { "gear", K.gray }, ["Path"] = { "docOnDoc", K.gray },
 	["Rarity RNG"] = { "crownFill", K.yellow },
+	["Auto Reconnect"] = { "arrowClockwise", K.teal }, ["Auto Reconnect Status"] = { "infoCircleFill", K.gray },
 }
 end
 
@@ -1651,7 +1654,7 @@ end
 -- ==========================================
 -- หน้า Shop
 -- ==========================================
-local merchantBtns, modeBtn, shopInfo, shopLiveRows
+local merchantBtns, modeBtn, shopInfo
 do
 	local f = UI.section(TAB.Shop, "Merchants", "ตรวจเงิน/ของขวัญก่อนซื้อ เปิดเฉพาะพ่อค้าที่ต้องการ")
 	local allMerchantNames = {}
@@ -1673,13 +1676,6 @@ do
 	modeBtn = UI.modeRow(o, "Traveling Mode", "Buy All In Stock", "Only Unowned")
 	modeBtn:Set(false)
 	shopInfo = UI.info(o, "Shop", "Idle (Bought: 0)")
-
-	-- [เพิ่มใหม่] แสดงของในร้านค้า ณ ตอนนี้ + เวลารีสต็อก ในหน้า Shop เดิม
-	local liveForm = UI.section(TAB.Shop, "Live Stock & Restock", "รายการไอเท็มในร้านค้าปัจจุบันและเวลารีสต็อก")
-	shopLiveRows = {}
-	for _, mId in ipairs(allMerchantNames) do
-		shopLiveRows[mId] = UI.info(liveForm, mId, "กำลังโหลดข้อมูล...")
-	end
 end
 
 -- ==========================================
@@ -1811,6 +1807,8 @@ local afkBtn, autoExecBtn, applyAutoExec, cfgLbl
 do
 	local f = UI.section(TAB.Settings, "General")
 	afkBtn = UI.toggleRow(f, "Anti-AFK & Block Rejoin: OFF", "กันหลุดจากการ AFK และกันระบบ rejoin")
+	UI.reconnectBtn = UI.toggleRow(f, "Auto Reconnect: OFF", "เน็ตหลุด/โดนเตะ/ขึ้นหน้า Error แล้วจะพยายามกลับเข้าเกมเอง")
+	UI.reconnectInfo = UI.info(f, "Auto Reconnect Status", "ปิดอยู่")
 	autoExecBtn = UI.toggleRow(f, "Auto Execute: OFF", "โหลดสคริปต์เองทุกครั้งที่เข้าเกม")
 	local autoExecInfo = UI.info(f, "Auto Execute Status", "ปิดอยู่")
 	local copyLoaderBtn = UI.buttonRow(f, "Loader", "ถ้า Auto Execute เขียนไฟล์เองไม่ได้ ให้คัดลอกไปวางในโฟลเดอร์ autoexec", "Copy Loader", "Primary")
@@ -1871,7 +1869,7 @@ end
 local okCfg, cfg = pcall(function()
 	return game:GetService("HttpService"):JSONDecode(readfile("im_.vox/" .. tostring(lp.UserId) .. ".json"))
 end)
-if okCfg and type(cfg) == "table" and cfg.AutoExecEnabled == false then return end
+if okCfg and type(cfg) == "table" and cfg.AutoExecEnabled ~= true and cfg.AutoReconnect ~= true then return end
 
 -- กันรันซ้ำภายในเซิร์ฟเวอร์เดียวกัน (แต่ให้รันใหม่เมื่อย้ายเซิร์ฟ)
 local env = getgenv()
@@ -1989,8 +1987,88 @@ warn("[Rarity RNG] โหลดสคริปต์จาก GitHub ไม่�
 			if type(clear_teleport_queue) == "function" then clear_teleport_queue() end
 		end)
 		UI.writeAutoexecFile(false)
+		if getgenv().AutoReconnect then UI.armQueue() end -- Auto Reconnect ยังต้องใช้ตัวรันหลังต่อใหม่
 		autoExecInfo.Text = "ปิดแล้ว"
 		return true
+	end
+
+	-- ===== Auto Reconnect: หลุดเมื่อไหร่พยายามกลับเข้าเกมเอง (ลองซ้ำ + รอนานขึ้นเรื่อยๆ) =====
+	do
+		local TeleportService = game:GetService("TeleportService")
+		local GuiService = game:GetService("GuiService")
+		local st = { on = false, running = false, teleporting = false, conns = {}, gen = 0 }
+		local function say(t) UI.reconnectInfo.Text = t end
+
+		local function reconnectLoop(reason)
+			if st.running or not st.on then return end
+			st.running = true
+			task.spawn(function()
+				local attempt = 0
+				while st.on and sg.Parent do
+					attempt += 1
+					say(string.format("หลุดจากเกม (%s) — กำลังต่อใหม่ ครั้งที่ %d", reason, attempt))
+					UI.armQueue() -- ให้สคริปต์ตามไปรันหลังเข้าเกมใหม่
+					local failed = false
+					local failConn = TeleportService.TeleportInitFailed:Connect(function() failed = true end)
+					local ok = pcall(function()
+						if attempt <= 2 and game.JobId ~= "" then
+							TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) -- เซิร์ฟเดิมก่อน
+						else
+							TeleportService:Teleport(game.PlaceId, LocalPlayer) -- เซิร์ฟไหนก็ได้
+						end
+					end)
+					local t0 = os.clock()
+					while ok and not failed and st.on and os.clock() - t0 < 25 do task.wait(0.5) end
+					failConn:Disconnect()
+					if not st.on then break end
+					local wait = math.min(30, 4 + attempt * 3)
+					say(string.format("ต่อไม่สำเร็จ — ลองใหม่ใน %d วินาที (ครั้งที่ %d)", wait, attempt))
+					task.wait(wait)
+				end
+				st.running = false
+			end)
+		end
+
+		function UI.applyReconnect(on)
+			st.on = on == true
+			st.gen += 1
+			local gen = st.gen
+			for _, c in ipairs(st.conns) do pcall(function() c:Disconnect() end) end
+			table.clear(st.conns)
+			if not st.on then
+				say("ปิดอยู่")
+				return
+			end
+			say("เฝ้าระวังอยู่ — ถ้าหลุดจะต่อใหม่ให้เอง")
+			UI.armQueue()
+			local function add(c) table.insert(st.conns, UI.track(c)) end
+			add(LocalPlayer.OnTeleport:Connect(function(state)
+				if state == Enum.TeleportState.Failed then st.teleporting = false else st.teleporting = true end
+			end))
+			add(GuiService.ErrorMessageChanged:Connect(function(msg)
+				if msg and msg ~= "" then reconnectLoop("error") end
+			end))
+			add(NetworkClient.ChildRemoved:Connect(function()
+				task.delay(3, function()
+					if st.on and not st.teleporting then reconnectLoop("network") end
+				end)
+			end))
+			task.spawn(function() -- หน้าต่าง Error ของ Roblox (Disconnected / Kicked)
+				local gui = CoreGui:WaitForChild("RobloxPromptGui", 10)
+				local overlay = gui and gui:WaitForChild("promptOverlay", 10)
+				if not overlay or gen ~= st.gen then return end
+				add(overlay.ChildAdded:Connect(function(ch)
+					if ch.Name == "ErrorPrompt" then reconnectLoop("prompt") end
+				end))
+				if overlay:FindFirstChild("ErrorPrompt") then reconnectLoop("prompt") end
+			end)
+		end
+
+		UI.reconnectBtn.MouseButton1Click:Connect(function()
+			getgenv().AutoReconnect = not getgenv().AutoReconnect
+			UI.applyReconnect(getgenv().AutoReconnect)
+			UI.reconnectBtn.Text = getgenv().AutoReconnect and "Auto Reconnect: ON" or "Auto Reconnect: OFF"
+		end)
 	end
 
 	autoExecBtn.MouseButton1Click:Connect(function()
@@ -2291,7 +2369,12 @@ iconStroke.Parent = toggleIcon
 
 local function toggleMainUI()
 	-- ซ่อน/แสดงทันที (ไม่ใช้แอนิเมชันย่อของ Cascade ที่ต้อง tween ทั้งหน้าต่างทำให้กระตุก)
-	window.Visible = not window.Visible
+	if window.Minimized then
+		window.Minimized = false -- กู้กรณีถูกย่อไว้ด้วยปุ่มของ Cascade
+		window.Visible = true
+	else
+		window.Visible = not window.Visible
+	end
 	iconStroke.Color = window.Visible and C.ACCENT or C.OFF
 end
 
@@ -2399,7 +2482,7 @@ local cfgSupported = type(writefile) == "function" and type(readfile) == "functi
 local BOOL_KEYS = {
 	"AutoDungeonAll", "AutoJoinDungeon", "SmartDungeonDifficulty", "AutoLeaveIfWeak",
 	"AutoBuyOnlyUnowned", "AutoCrimsonLab", "AutoCraftLabPotions", "AutoDungeonUpgrades",
-	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop", "AutoCollectDrops", "AutoExecEnabled",
+	"AutoThornRuneWhenDone", "AntiAFKEnabled", "LabOnlySelectedQueue", "AutoRollAura", "AutoXmasLoop", "AutoCollectDrops", "AutoExecEnabled", "AutoReconnect",
 }
 
 -- ซิงก์ข้อความ/สีของปุ่มและช่องกรอกทั้งหมดให้ตรงกับค่าใน getgenv()
@@ -2420,6 +2503,7 @@ local function refreshAllButtons()
 	setBtn(auraRollBtn, "Aura Roll", env.AutoRollAura)
 	setBtn(dropBtn, "Collect Floor Drops", env.AutoCollectDrops)
 	setBtn(autoExecBtn, "Auto Execute", env.AutoExecEnabled)
+	setBtn(UI.reconnectBtn, "Auto Reconnect", env.AutoReconnect)
 	modeBtn:Set(env.AutoBuyOnlyUnowned)
 	qModeBtn:Set(env.LabOnlySelectedQueue)
 	for name, btn in pairs(merchantBtns) do
@@ -2601,6 +2685,7 @@ local function loadConfig()
 	local okApply = pcall(applyConfig, cfg)
 	pcall(refreshAllButtons)
 	if getgenv().AntiAFKEnabled then applyRejoinServiceLock(true) end
+	UI.applyReconnect(getgenv().AutoReconnect)
 	if getgenv().AutoExecEnabled and not applyAutoExec(true) then
 		getgenv().AutoExecEnabled = false -- เขียนไฟล์ไม่ได้ ให้สถานะตรงกับความจริง
 		pcall(refreshAllButtons)
@@ -2817,77 +2902,6 @@ task.spawn(function()
 end)
 end
 
-local function formatRestockTime(mClient)
-	if type(mClient) ~= "table" then return "" end
-	local restockVal = nil
-	for _, key in ipairs({ "nextRestock", "restockTime", "endTime", "refreshTime", "resetTime", "nextRefresh" }) do
-		local sig = mClient[key]
-		if type(sig) == "function" then
-			local ok, v = pcall(sig)
-			if ok and tonumber(v) then restockVal = tonumber(v); break end
-		elseif type(sig) == "number" then
-			restockVal = sig
-			break
-		end
-	end
-	if not restockVal then return "" end
-	local rem = math.max(0, math.ceil(restockVal - workspace:GetServerTimeNow()))
-	local m = math.floor(rem / 60)
-	local s = rem % 60
-	return string.format(" | รีอีก %d:%02d น.", m, s)
-end
-
-local function updateShopLiveUI()
-	if not shopLiveRows then return end
-	for _, merchantName in ipairs(TRAVELING_MERCHANTS) do
-		local rowInfo = shopLiveRows[merchantName]
-		if rowInfo then
-			local tType = Merchants:getTravelingType(merchantName)
-			local tClient = client.travelingMerchants and client.travelingMerchants[merchantName]
-			local lines = {}
-			if tType and tClient and tClient.stocks then
-				for slot = 1, (tType.offerAmount or 3) do
-					local slotData = tClient.stocks[slot]
-					if slotData and slotData.offer and slotData.stock then
-						local offerId = slotData.offer()
-						local stockLeft = tonumber(slotData.stock()) or 0
-						if offerId then
-							local offerInfo = tType.offers and tType.offers[offerId]
-							local itemId = offerInfo and offerInfo.item
-							local itemInfo = itemId and Items:get(itemId)
-							local itemName = (itemInfo and itemInfo.name) or tostring(itemId)
-							table.insert(lines, string.format("%s (x%d)", itemName, stockLeft))
-						end
-					end
-				end
-			end
-			local timeTxt = formatRestockTime(tClient)
-			rowInfo.Text = (#lines > 0 and table.concat(lines, ", ") or "ไม่มีของ") .. timeTxt
-		end
-	end
-
-	for _, merchantName in ipairs(NORMAL_MERCHANTS) do
-		local rowInfo = shopLiveRows[merchantName]
-		if rowInfo then
-			local nType = Merchants:getType(merchantName)
-			local nClient = client.merchants and client.merchants[merchantName]
-			local lines = {}
-			if nType and nType.stocks and nClient and nClient.inStock then
-				for stockId, stockInfo in pairs(nType.stocks) do
-					local key = tostring(stockId)
-					local inStock = (nClient.inStock[key] and tonumber(nClient.inStock[key]())) or 0
-					if inStock > 0 then
-						local name = tostring(stockInfo.name or key)
-						table.insert(lines, string.format("%s (x%d)", name, inStock))
-					end
-				end
-			end
-			local timeTxt = formatRestockTime(nClient)
-			rowInfo.Text = (#lines > 0 and table.concat(lines, ", ") or "หมดสต็อก") .. timeTxt
-		end
-	end
-end
-
 task.spawn(function()
 	local totalBought = 0
 	while sg.Parent do
@@ -2973,7 +2987,6 @@ task.spawn(function()
 		if not boughtThisCycle then
 			shopInfo.Text = skippedNoMoney and string.format("Shop: เงิน/ของขวัญไม่พอ (Bought: %d)", totalBought) or string.format("Shop: เฝ้ารอรีสต็อก (Bought: %d)", totalBought)
 		end
-                pcall(updateShopLiveUI)
 		task.wait(SCAN_MERCHANT_INTERVAL)
 	end
 end)
