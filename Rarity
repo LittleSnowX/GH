@@ -1651,7 +1651,7 @@ end
 -- ==========================================
 -- หน้า Shop
 -- ==========================================
-local merchantBtns, modeBtn, shopInfo
+local merchantBtns, modeBtn, shopInfo, shopLiveRows
 do
 	local f = UI.section(TAB.Shop, "Merchants", "ตรวจเงิน/ของขวัญก่อนซื้อ เปิดเฉพาะพ่อค้าที่ต้องการ")
 	local allMerchantNames = {}
@@ -1673,6 +1673,13 @@ do
 	modeBtn = UI.modeRow(o, "Traveling Mode", "Buy All In Stock", "Only Unowned")
 	modeBtn:Set(false)
 	shopInfo = UI.info(o, "Shop", "Idle (Bought: 0)")
+
+	-- [เพิ่มใหม่] แสดงของในร้านค้า ณ ตอนนี้ + เวลารีสต็อก ในหน้า Shop เดิม
+	local liveForm = UI.section(TAB.Shop, "Live Stock & Restock", "รายการไอเท็มในร้านค้าปัจจุบันและเวลารีสต็อก")
+	shopLiveRows = {}
+	for _, mId in ipairs(allMerchantNames) do
+		shopLiveRows[mId] = UI.info(liveForm, mId, "กำลังโหลดข้อมูล...")
+	end
 end
 
 -- ==========================================
@@ -2810,6 +2817,77 @@ task.spawn(function()
 end)
 end
 
+local function formatRestockTime(mClient)
+	if type(mClient) ~= "table" then return "" end
+	local restockVal = nil
+	for _, key in ipairs({ "nextRestock", "restockTime", "endTime", "refreshTime", "resetTime", "nextRefresh" }) do
+		local sig = mClient[key]
+		if type(sig) == "function" then
+			local ok, v = pcall(sig)
+			if ok and tonumber(v) then restockVal = tonumber(v); break end
+		elseif type(sig) == "number" then
+			restockVal = sig
+			break
+		end
+	end
+	if not restockVal then return "" end
+	local rem = math.max(0, math.ceil(restockVal - workspace:GetServerTimeNow()))
+	local m = math.floor(rem / 60)
+	local s = rem % 60
+	return string.format(" | รีอีก %d:%02d น.", m, s)
+end
+
+local function updateShopLiveUI()
+	if not shopLiveRows then return end
+	for _, merchantName in ipairs(TRAVELING_MERCHANTS) do
+		local rowInfo = shopLiveRows[merchantName]
+		if rowInfo then
+			local tType = Merchants:getTravelingType(merchantName)
+			local tClient = client.travelingMerchants and client.travelingMerchants[merchantName]
+			local lines = {}
+			if tType and tClient and tClient.stocks then
+				for slot = 1, (tType.offerAmount or 3) do
+					local slotData = tClient.stocks[slot]
+					if slotData and slotData.offer and slotData.stock then
+						local offerId = slotData.offer()
+						local stockLeft = tonumber(slotData.stock()) or 0
+						if offerId then
+							local offerInfo = tType.offers and tType.offers[offerId]
+							local itemId = offerInfo and offerInfo.item
+							local itemInfo = itemId and Items:get(itemId)
+							local itemName = (itemInfo and itemInfo.name) or tostring(itemId)
+							table.insert(lines, string.format("%s (x%d)", itemName, stockLeft))
+						end
+					end
+				end
+			end
+			local timeTxt = formatRestockTime(tClient)
+			rowInfo.Text = (#lines > 0 and table.concat(lines, ", ") or "ไม่มีของ") .. timeTxt
+		end
+	end
+
+	for _, merchantName in ipairs(NORMAL_MERCHANTS) do
+		local rowInfo = shopLiveRows[merchantName]
+		if rowInfo then
+			local nType = Merchants:getType(merchantName)
+			local nClient = client.merchants and client.merchants[merchantName]
+			local lines = {}
+			if nType and nType.stocks and nClient and nClient.inStock then
+				for stockId, stockInfo in pairs(nType.stocks) do
+					local key = tostring(stockId)
+					local inStock = (nClient.inStock[key] and tonumber(nClient.inStock[key]())) or 0
+					if inStock > 0 then
+						local name = tostring(stockInfo.name or key)
+						table.insert(lines, string.format("%s (x%d)", name, inStock))
+					end
+				end
+			end
+			local timeTxt = formatRestockTime(nClient)
+			rowInfo.Text = (#lines > 0 and table.concat(lines, ", ") or "หมดสต็อก") .. timeTxt
+		end
+	end
+end
+
 task.spawn(function()
 	local totalBought = 0
 	while sg.Parent do
@@ -2895,6 +2973,7 @@ task.spawn(function()
 		if not boughtThisCycle then
 			shopInfo.Text = skippedNoMoney and string.format("Shop: เงิน/ของขวัญไม่พอ (Bought: %d)", totalBought) or string.format("Shop: เฝ้ารอรีสต็อก (Bought: %d)", totalBought)
 		end
+                pcall(updateShopLiveUI)
 		task.wait(SCAN_MERCHANT_INTERVAL)
 	end
 end)
